@@ -9075,10 +9075,9 @@ impl Worker {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
                 tokio::task::spawn_blocking(move || {
-                    let result = image::open(&path)
-                        .map_err(|error| error.to_string())
-                        .map(|img| {
-                            let rgba = img.to_rgba8();
+                    let result =
+                        crate::bounded_image::decode_oriented_file(&path).map(|(img, _)| {
+                            let rgba = img.into_rgba8();
                             let (width, height) = rgba.dimensions();
                             crate::model::DecodedImage {
                                 width: width as usize,
@@ -15031,7 +15030,8 @@ async fn download_avatar(url: String, path: PathBuf) -> Result<PathBuf, String> 
 /// Crops a picture file to a centred square and encodes it at the size
 /// WhatsApp uses for profile and group pictures.
 fn profile_picture_jpeg(path: &std::path::Path) -> Result<Vec<u8>, String> {
-    square_picture_jpeg(&image::open(path).map_err(|error| error.to_string())?)
+    let (decoded, _) = crate::bounded_image::decode_oriented_file(path)?;
+    square_picture_jpeg(&decoded)
 }
 
 /// Crops a picture to a centred square, scales it down to 640 pixels (a
@@ -15283,6 +15283,35 @@ fn whatsapp_video_mime(mime: &str) -> bool {
     mime == "video/mp4"
 }
 
+struct PreparedPicture {
+    jpeg: Vec<u8>,
+    width: u32,
+    height: u32,
+    thumbnail: Option<Vec<u8>>,
+}
+
+/// Prepares an outgoing picture for upload: applies EXIF orientation to its
+/// dimensions and thumbnail, and bakes non-identity orientation into JPEG
+/// pixels so WhatsApp clients and EXIF-stripping paths show it upright.
+/// Unrotated JPEGs keep their original bytes untouched.
+fn prepare_picture_bytes(bytes: Vec<u8>, mime: &str) -> Result<PreparedPicture, String> {
+    let (decoded, orientation) = crate::bounded_image::decode_oriented(&bytes)?;
+    let (width, height) = (decoded.width(), decoded.height());
+    let thumbnail = thumbnail_jpeg(&decoded);
+    let jpeg = if mime == "image/jpeg" && orientation == image::metadata::Orientation::NoTransforms
+    {
+        bytes
+    } else {
+        encode_jpeg(&decoded, 88)?
+    };
+    Ok(PreparedPicture {
+        jpeg,
+        width,
+        height,
+        thumbnail,
+    })
+}
+
 /// Uploads a file and builds its message. Images are encoded as JPEG.
 async fn prepare_media(
     client: &Client,
@@ -15297,19 +15326,15 @@ async fn prepare_media(
         "image/jpeg" | "image/png" | "image/webp" | "image/bmp" | "image/tiff"
     );
     if is_picture {
-        let decoded = tokio::task::spawn_blocking({
-            let bytes = bytes.clone();
-            move || image::load_from_memory(&bytes).map_err(|error| error.to_string())
-        })
-        .await
-        .map_err(|error| error.to_string())??;
-        let (width, height) = (decoded.width(), decoded.height());
-        let jpeg = if mime == "image/jpeg" {
-            bytes
-        } else {
-            encode_jpeg(&decoded, 88)?
-        };
-        let thumbnail = thumbnail_jpeg(&decoded);
+        let mime_owned = mime.to_owned();
+        let PreparedPicture {
+            jpeg,
+            width,
+            height,
+            thumbnail,
+        } = tokio::task::spawn_blocking(move || prepare_picture_bytes(bytes, &mime_owned))
+            .await
+            .map_err(|error| error.to_string())??;
         let upload = upload_media(client, jpeg.clone(), MediaType::Image, uploading).await?;
         let mut message = image_message(upload, {
             let mut options = ImageOptions::default().with_mimetype("image/jpeg");
@@ -21358,6 +21383,156 @@ mod tests {
         let thumbnail = thumbnail_jpeg(&image).expect("thumbnail");
         let small = image::load_from_memory(&thumbnail).expect("decodes");
         assert!(small.width() <= THUMBNAIL_SIDE && small.height() <= THUMBNAIL_SIDE);
+    }
+
+    #[test]
+    fn prepare_picture_and_profile_picture_apply_exif_orientation() {
+        use image::ImageEncoder as _;
+
+        // 32x16 wide image: left half red, right half blue.
+        let raw_img = image::RgbImage::from_fn(32, 16, |x, _| {
+            if x < 16 {
+                image::Rgb([240, 20, 20])
+            } else {
+                image::Rgb([20, 20, 240])
+            }
+        });
+        let make_exif_jpeg = |tag: u8| {
+            let mut jpeg = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95);
+            encoder
+                .set_exif_metadata(vec![
+                    0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, tag, 0, 0, 0,
+                    0, 0, 0, 0,
+                ])
+                .expect("sets EXIF orientation");
+            encoder.encode_image(&raw_img).expect("encodes JPEG");
+            jpeg
+        };
+
+        // Orientation 1 (identity): original JPEG bytes pass through untouched.
+        let orient1 = make_exif_jpeg(1);
+        let prepared1 =
+            prepare_picture_bytes(orient1.clone(), "image/jpeg").expect("prepares orient 1");
+        assert_eq!(prepared1.jpeg, orient1);
+        assert_eq!((prepared1.width, prepared1.height), (32, 16));
+        let thumb1 =
+            image::load_from_memory(&prepared1.thumbnail.expect("thumb")).expect("decodes thumb");
+        assert!(thumb1.width() > thumb1.height());
+
+        // Orientation 6 (90° CW): 32x16 -> 16x32, red on top, blue on bottom, baked into pixels.
+        let orient6 = make_exif_jpeg(6);
+        let prepared6 =
+            prepare_picture_bytes(orient6.clone(), "image/jpeg").expect("prepares orient 6");
+        assert_eq!((prepared6.width, prepared6.height), (16, 32));
+        // Raw decode (ignoring EXIF) sees the baked 16x32 upright pixels.
+        let decoded6 = image::load_from_memory(&prepared6.jpeg)
+            .expect("decodes baked orient 6")
+            .to_rgb8();
+        assert_eq!(decoded6.dimensions(), (16, 32));
+        assert!(decoded6.get_pixel(8, 4)[0] > 180 && decoded6.get_pixel(8, 4)[2] < 80);
+        assert!(decoded6.get_pixel(8, 28)[2] > 180 && decoded6.get_pixel(8, 28)[0] < 80);
+        let thumb6 = image::load_from_memory(&prepared6.thumbnail.expect("thumb"))
+            .expect("decodes thumb 6")
+            .to_rgb8();
+        assert!(thumb6.height() > thumb6.width());
+        let top6 = thumb6.get_pixel(thumb6.width() / 2, thumb6.height() / 4);
+        let bottom6 = thumb6.get_pixel(thumb6.width() / 2, thumb6.height() * 3 / 4);
+        assert!(top6[0] > 180 && top6[2] < 80);
+        assert!(bottom6[2] > 180 && bottom6[0] < 80);
+
+        // Orientation 8 (270° CW): 32x16 -> 16x32, blue on top, red on bottom.
+        let orient8 = make_exif_jpeg(8);
+        let prepared8 =
+            prepare_picture_bytes(orient8.clone(), "image/jpeg").expect("prepares orient 8");
+        assert_eq!((prepared8.width, prepared8.height), (16, 32));
+        let decoded8 = image::load_from_memory(&prepared8.jpeg)
+            .expect("decodes baked orient 8")
+            .to_rgb8();
+        assert_eq!(decoded8.dimensions(), (16, 32));
+        assert!(decoded8.get_pixel(8, 4)[2] > 180 && decoded8.get_pixel(8, 4)[0] < 80);
+        assert!(decoded8.get_pixel(8, 28)[0] > 180 && decoded8.get_pixel(8, 28)[2] < 80);
+        let thumb8 = image::load_from_memory(&prepared8.thumbnail.expect("thumb"))
+            .expect("decodes thumb 8")
+            .to_rgb8();
+        assert!(thumb8.height() > thumb8.width());
+
+        // Orientation 3 (180°): 32x16 -> 32x16, blue on left, red on right.
+        let orient3 = make_exif_jpeg(3);
+        let prepared3 =
+            prepare_picture_bytes(orient3.clone(), "image/jpeg").expect("prepares orient 3");
+        assert_eq!((prepared3.width, prepared3.height), (32, 16));
+        let decoded3 = image::load_from_memory(&prepared3.jpeg)
+            .expect("decodes baked orient 3")
+            .to_rgb8();
+        assert_eq!(decoded3.dimensions(), (32, 16));
+        assert!(decoded3.get_pixel(4, 8)[2] > 180 && decoded3.get_pixel(4, 8)[0] < 80);
+        assert!(decoded3.get_pixel(28, 8)[0] > 180 && decoded3.get_pixel(28, 8)[2] < 80);
+
+        // Transparent PNG carrying EXIF Orientation 6 encodes to upright portrait JPEG.
+        let mut png_bytes = Vec::new();
+        let rgba_img = image::RgbaImage::from_fn(32, 16, |x, _| {
+            if x < 16 {
+                image::Rgba([240, 20, 20, 200])
+            } else {
+                image::Rgba([20, 20, 240, 255])
+            }
+        });
+        let mut png_encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+        png_encoder
+            .set_exif_metadata(vec![
+                0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0,
+                0, 0,
+            ])
+            .expect("sets PNG EXIF orientation");
+        png_encoder
+            .write_image(&rgba_img, 32, 16, image::ExtendedColorType::Rgba8)
+            .expect("encodes PNG");
+        let prepared_png =
+            prepare_picture_bytes(png_bytes, "image/png").expect("prepares oriented PNG");
+        assert_eq!((prepared_png.width, prepared_png.height), (16, 32));
+        assert_eq!(&prepared_png.jpeg[..2], &[0xff, 0xd8]);
+        let decoded_png = image::load_from_memory(&prepared_png.jpeg)
+            .expect("decodes JPEG from oriented PNG")
+            .to_rgb8();
+        assert_eq!(decoded_png.dimensions(), (16, 32));
+        assert!(decoded_png.get_pixel(8, 4)[0] > 180 && decoded_png.get_pixel(8, 4)[2] < 80);
+        assert!(decoded_png.get_pixel(8, 28)[2] > 180 && decoded_png.get_pixel(8, 28)[0] < 80);
+        let png_thumb =
+            image::load_from_memory(&prepared_png.thumbnail.expect("png thumb")).expect("thumb");
+        assert!(png_thumb.height() > png_thumb.width());
+
+        // Profile picture crops each oriented photo to a centred upright 16x16 square.
+        let file = tempfile::Builder::new()
+            .suffix(".jpg")
+            .tempfile()
+            .expect("temp jpeg");
+        std::fs::write(file.path(), &orient6).expect("writes orient 6");
+        let avatar6 =
+            image::load_from_memory(&profile_picture_jpeg(file.path()).expect("avatar 6"))
+                .expect("decodes avatar 6")
+                .to_rgb8();
+        assert_eq!(avatar6.dimensions(), (16, 16));
+        assert!(avatar6.get_pixel(8, 2)[0] > 180 && avatar6.get_pixel(8, 2)[2] < 80);
+        assert!(avatar6.get_pixel(8, 13)[2] > 180 && avatar6.get_pixel(8, 13)[0] < 80);
+
+        std::fs::write(file.path(), &orient8).expect("writes orient 8");
+        let avatar8 =
+            image::load_from_memory(&profile_picture_jpeg(file.path()).expect("avatar 8"))
+                .expect("decodes avatar 8")
+                .to_rgb8();
+        assert_eq!(avatar8.dimensions(), (16, 16));
+        assert!(avatar8.get_pixel(8, 2)[2] > 180 && avatar8.get_pixel(8, 2)[0] < 80);
+        assert!(avatar8.get_pixel(8, 13)[0] > 180 && avatar8.get_pixel(8, 13)[2] < 80);
+
+        std::fs::write(file.path(), &orient3).expect("writes orient 3");
+        let avatar3 =
+            image::load_from_memory(&profile_picture_jpeg(file.path()).expect("avatar 3"))
+                .expect("decodes avatar 3")
+                .to_rgb8();
+        assert_eq!(avatar3.dimensions(), (16, 16));
+        assert!(avatar3.get_pixel(2, 8)[2] > 180 && avatar3.get_pixel(2, 8)[0] < 80);
+        assert!(avatar3.get_pixel(13, 8)[0] > 180 && avatar3.get_pixel(13, 8)[2] < 80);
     }
 
     #[test]

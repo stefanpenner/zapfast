@@ -329,13 +329,9 @@ impl CustomImage {
     }
 }
 
-/// Reads an image for display, no larger than [`MAX_SIDE`].
+/// Reads an image for display, oriented by EXIF and no larger than [`MAX_SIDE`].
 pub fn decode(path: &Path) -> Result<ColorImage, String> {
-    let decoded = image::ImageReader::open(path)
-        .and_then(image::ImageReader::with_guessed_format)
-        .map_err(|error| error.to_string())?
-        .decode()
-        .map_err(|error| error.to_string())?;
+    let (decoded, _) = crate::bounded_image::decode_oriented_file(path)?;
     let rgba = bounded(decoded).to_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     Ok(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
@@ -350,15 +346,17 @@ fn bounded(image: image::DynamicImage) -> image::DynamicImage {
 }
 
 /// Copies a chosen image to ZapFast's own `wallpaper.<ext>`, so the original
-/// may move or go. An image larger than [`MAX_SIDE`] is scaled down first and
-/// stored as JPEG, or PNG when it has transparency; a smaller one is copied as
-/// it is. Earlier copies are removed once the new one is in place.
+/// may move or go. An image larger than [`MAX_SIDE`] or carrying a non-identity
+/// EXIF orientation is oriented, scaled down if needed, and stored as JPEG, or
+/// PNG when it has transparency; a smaller upright one is copied as it is.
+/// Earlier copies are removed once the new one is in place.
 pub fn import(source: &Path, state: &Path) -> Result<PathBuf, String> {
     let bytes = std::fs::read(source).map_err(|error| error.to_string())?;
     let format = image::guess_format(&bytes).map_err(|_| "not an image".to_owned())?;
-    let decoded =
-        image::load_from_memory_with_format(&bytes, format).map_err(|error| error.to_string())?;
-    let (contents, extension) = if decoded.width().max(decoded.height()) > MAX_SIDE {
+    let (decoded, orientation) = crate::bounded_image::decode_oriented(&bytes)?;
+    let (contents, extension) = if decoded.width().max(decoded.height()) > MAX_SIDE
+        || orientation != image::metadata::Orientation::NoTransforms
+    {
         encode(&bounded(decoded))?
     } else {
         let extension = match format {
@@ -618,5 +616,103 @@ mod tests {
         assert!(custom.ready().is_none_or(|(next, _)| next > generation));
         custom.sync(None, &waker);
         assert!(custom.ready().is_none());
+    }
+
+    fn write_exif_jpeg(path: &Path, tag: u8) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let img = image::RgbImage::from_fn(16, 8, |x, _| {
+            if x < 8 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        let mut jpeg = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95);
+        encoder
+            .set_exif_metadata(vec![
+                0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, tag, 0, 0, 0, 0, 0,
+                0, 0,
+            ])
+            .unwrap();
+        encoder.encode_image(&img).unwrap();
+        std::fs::write(path, &jpeg).unwrap();
+        jpeg
+    }
+
+    #[test]
+    fn exif_rotated_wallpapers_decode_and_import_right_side_up() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under(&root.path().join("app"));
+
+        // Orientation 6 (90° CW): 16x8 -> 8x16, red on top, blue on bottom.
+        let orient6 = root.path().join("orient6.jpg");
+        write_exif_jpeg(&orient6, 6);
+        let decoded = decode(&orient6).expect("decodes orient 6");
+        assert_eq!(decoded.resolution(), [8, 16]);
+        assert!(decoded[(4, 4)].r() > 200 && decoded[(4, 4)].b() < 60);
+        assert!(decoded[(4, 12)].b() > 200 && decoded[(4, 12)].r() < 60);
+
+        let imported = import(&orient6, &dirs.state).expect("imports orient 6");
+        assert_eq!(image::image_dimensions(&imported).unwrap(), (8, 16));
+        let reloaded = decode(&imported).expect("decodes imported orient 6");
+        assert_eq!(reloaded.resolution(), [8, 16]);
+        assert!(reloaded[(4, 4)].r() > 200 && reloaded[(4, 4)].b() < 60);
+        assert!(reloaded[(4, 12)].b() > 200 && reloaded[(4, 12)].r() < 60);
+
+        // Orientation 8 (270° CW): 16x8 -> 8x16, blue on top, red on bottom.
+        let orient8 = root.path().join("orient8.jpg");
+        write_exif_jpeg(&orient8, 8);
+        let imported8 = import(&orient8, &dirs.state).expect("imports orient 8");
+        assert_eq!(image::image_dimensions(&imported8).unwrap(), (8, 16));
+        let reloaded8 = decode(&imported8).expect("decodes imported orient 8");
+        assert!(reloaded8[(4, 4)].b() > 200 && reloaded8[(4, 4)].r() < 60);
+        assert!(reloaded8[(4, 12)].r() > 200 && reloaded8[(4, 12)].b() < 60);
+
+        // Orientation 3 (180°): 16x8 -> 16x8, blue on left, red on right.
+        let orient3 = root.path().join("orient3.jpg");
+        write_exif_jpeg(&orient3, 3);
+        let imported3 = import(&orient3, &dirs.state).expect("imports orient 3");
+        assert_eq!(image::image_dimensions(&imported3).unwrap(), (16, 8));
+        let reloaded3 = decode(&imported3).expect("decodes imported orient 3");
+        assert!(reloaded3[(4, 4)].b() > 200 && reloaded3[(4, 4)].r() < 60);
+        assert!(reloaded3[(12, 4)].r() > 200 && reloaded3[(12, 4)].b() < 60);
+
+        // Orientation 1 (identity): small JPEG is copied verbatim without re-encoding.
+        let orient1 = root.path().join("orient1.jpg");
+        let original = write_exif_jpeg(&orient1, 1);
+        let imported1 = import(&orient1, &dirs.state).expect("imports orient 1");
+        assert_eq!(std::fs::read(&imported1).unwrap(), original);
+
+        // Transparent PNG carrying EXIF Orientation 6 rotates upright and stays PNG with alpha.
+        let alpha_png = root.path().join("alpha-orient6.png");
+        {
+            use image::ImageEncoder as _;
+            let rgba = image::RgbaImage::from_fn(16, 8, |x, _| {
+                if x < 8 {
+                    image::Rgba([255, 0, 0, 128])
+                } else {
+                    image::Rgba([0, 0, 255, 0])
+                }
+            });
+            let mut png = Vec::new();
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+            encoder
+                .set_exif_metadata(vec![
+                    0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0,
+                    0, 0, 0,
+                ])
+                .unwrap();
+            encoder
+                .write_image(&rgba, 16, 8, image::ExtendedColorType::Rgba8)
+                .unwrap();
+            std::fs::write(&alpha_png, &png).unwrap();
+        }
+        let imported_png = import(&alpha_png, &dirs.state).expect("imports transparent orient 6");
+        assert_eq!(imported_png, dirs.wallpaper_file("png"));
+        assert_eq!(image::image_dimensions(&imported_png).unwrap(), (8, 16));
+        let stored_rgba = image::open(&imported_png).unwrap().into_rgba8();
+        assert_eq!(*stored_rgba.get_pixel(4, 4), image::Rgba([255, 0, 0, 128]));
+        assert_eq!(stored_rgba.get_pixel(4, 12)[3], 0);
     }
 }

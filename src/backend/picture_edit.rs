@@ -48,20 +48,19 @@ pub(crate) fn preview(width: usize, height: usize, rgba: &[u8]) -> Option<egui::
     ))
 }
 
-/// A picture's size, read without keeping its pixels.
+/// A picture's EXIF-oriented size, read without keeping its pixels.
 pub fn inspect(bytes: &[u8]) -> Result<(u32, u32), String> {
-    let picture = image::load_from_memory(bytes)
-        .map_err(|error| format!("This picture could not be read: {error}"))?;
-    Ok((picture.width(), picture.height()))
+    crate::bounded_image::oriented_dimensions(bytes)
+        .map_err(|error| format!("This picture could not be read: {error}"))
 }
 
-/// The picture turned by whole quarter turns clockwise, then cropped. The
-/// crop is measured in the turned picture, which is what the editor showed.
+/// The picture oriented by EXIF, turned by whole quarter turns clockwise, then
+/// cropped. The crop is measured in the turned picture, which is what the
+/// editor showed.
 pub fn edit(bytes: &[u8], crop: PictureCrop, turns: u8) -> Result<Edited, String> {
-    let picture = image::load_from_memory(bytes)
-        .map_err(|error| format!("This picture could not be read: {error}"))?
-        .to_rgba8();
-    turned_and_cropped(picture, crop, turns)
+    let (picture, _) = crate::bounded_image::decode_oriented(bytes)
+        .map_err(|error| format!("This picture could not be read: {error}"))?;
+    turned_and_cropped(picture.into_rgba8(), crop, turns)
 }
 
 /// The same for a pasted picture, which has no file to read back.
@@ -394,5 +393,82 @@ mod tests {
         )
         .expect_err("refuses");
         assert!(!error.is_empty());
+    }
+
+    /// Encodes a 16x8 JPEG whose left half is red and right half is blue,
+    /// tagged with EXIF Orientation `tag`.
+    fn exif_jpeg(tag: u8) -> Vec<u8> {
+        use image::ImageEncoder as _;
+        let image = image::RgbImage::from_fn(16, 8, |x, _| {
+            if x < 8 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        let mut jpeg = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95);
+        // Little-endian TIFF IFD: one SHORT Orientation entry with value `tag`.
+        encoder
+            .set_exif_metadata(vec![
+                0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, tag, 0, 0, 0, 0, 0,
+                0, 0,
+            ])
+            .expect("sets exif");
+        encoder.encode_image(&image).expect("encodes jpeg");
+        jpeg
+    }
+
+    #[test]
+    fn exif_rotated_jpegs_report_oriented_sizes_and_edit_right_side_up() {
+        // Orientation 6 (90° CW): 16x8 -> 8x16, red on top, blue on bottom.
+        let orient6 = exif_jpeg(6);
+        assert_eq!(inspect(&orient6).expect("reads orient 6"), (8, 16));
+        let edited6 = edit(&orient6, PictureCrop::full(8, 16), 0).expect("edits orient 6");
+        let pic6 = decoded(&edited6);
+        assert_eq!(pic6.dimensions(), (8, 16));
+        assert!(pic6.get_pixel(4, 4)[0] > 200 && pic6.get_pixel(4, 4)[2] < 60);
+        assert!(pic6.get_pixel(4, 12)[2] > 200 && pic6.get_pixel(4, 12)[0] < 60);
+
+        // Cropping the top half of the oriented 8x16 image keeps only the red half.
+        let cropped = edit(
+            &orient6,
+            PictureCrop {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            },
+            0,
+        )
+        .expect("crops orient 6");
+        let cropped_pic = decoded(&cropped);
+        assert_eq!(cropped_pic.dimensions(), (8, 8));
+        assert!(cropped_pic.get_pixel(4, 4)[0] > 200 && cropped_pic.get_pixel(4, 4)[2] < 60);
+
+        // Turning an Orientation-6 image another 90° CW gives 16x8 with red on right, blue on left.
+        let turned = edit(&orient6, PictureCrop::full(16, 8), 1).expect("turns orient 6");
+        let turned_pic = decoded(&turned);
+        assert_eq!(turned_pic.dimensions(), (16, 8));
+        assert!(turned_pic.get_pixel(12, 4)[0] > 200 && turned_pic.get_pixel(12, 4)[2] < 60);
+        assert!(turned_pic.get_pixel(4, 4)[2] > 200 && turned_pic.get_pixel(4, 4)[0] < 60);
+
+        // Orientation 8 (270° CW): 16x8 -> 8x16, blue on top, red on bottom.
+        let orient8 = exif_jpeg(8);
+        assert_eq!(inspect(&orient8).expect("reads orient 8"), (8, 16));
+        let edited8 = edit(&orient8, PictureCrop::full(8, 16), 0).expect("edits orient 8");
+        let pic8 = decoded(&edited8);
+        assert_eq!(pic8.dimensions(), (8, 16));
+        assert!(pic8.get_pixel(4, 4)[2] > 200 && pic8.get_pixel(4, 4)[0] < 60);
+        assert!(pic8.get_pixel(4, 12)[0] > 200 && pic8.get_pixel(4, 12)[2] < 60);
+
+        // Orientation 3 (180°): 16x8 -> 16x8, blue on left, red on right.
+        let orient3 = exif_jpeg(3);
+        assert_eq!(inspect(&orient3).expect("reads orient 3"), (16, 8));
+        let edited3 = edit(&orient3, PictureCrop::full(16, 8), 0).expect("edits orient 3");
+        let pic3 = decoded(&edited3);
+        assert_eq!(pic3.dimensions(), (16, 8));
+        assert!(pic3.get_pixel(4, 4)[2] > 200 && pic3.get_pixel(4, 4)[0] < 60);
+        assert!(pic3.get_pixel(12, 4)[0] > 200 && pic3.get_pixel(12, 4)[2] < 60);
     }
 }

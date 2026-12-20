@@ -9,13 +9,14 @@ pub const SIDE: u32 = 512;
 /// WhatsApp rejects still stickers larger than this.
 const LIMIT: usize = 100 * 1024;
 
-/// A picture's size and whether it has any transparent pixel.
+/// A picture's EXIF-oriented size and whether it has any transparent pixel.
 pub fn inspect(bytes: &[u8]) -> Result<(u32, u32, bool), String> {
-    let picture = image::load_from_memory(bytes)
+    let (picture, _) = crate::bounded_image::decode_oriented(bytes)
         .map_err(|error| format!("This picture could not be read: {error}"))?;
+    let (width, height) = (picture.width(), picture.height());
     let transparent =
-        picture.color().has_alpha() && picture.to_rgba8().pixels().any(|pixel| pixel[3] < 255);
-    Ok((picture.width(), picture.height(), transparent))
+        picture.color().has_alpha() && picture.into_rgba8().pixels().any(|pixel| pixel[3] < 255);
+    Ok((width, height, transparent))
 }
 
 /// Makes the sticker. Without `transparent`, see-through areas become white.
@@ -25,9 +26,9 @@ pub fn make(
     transparent: bool,
     emojis: &[String],
 ) -> Result<Vec<u8>, String> {
-    let picture = image::load_from_memory(bytes)
-        .map_err(|error| format!("This picture could not be read: {error}"))?
-        .to_rgba8();
+    let (picture, _) = crate::bounded_image::decode_oriented(bytes)
+        .map_err(|error| format!("This picture could not be read: {error}"))?;
+    let picture = picture.into_rgba8();
     let crop = crop.clamped(picture.width(), picture.height());
     let square =
         image::imageops::crop_imm(&picture, crop.x, crop.y, crop.side, crop.side).to_image();
@@ -145,5 +146,44 @@ mod tests {
         assert_eq!(corner[3], 255);
         assert!(corner[0] > 240 && corner[1] > 240 && corner[2] > 240);
         assert!(!inspect(&png(8, 8, false)).expect("reads").2);
+    }
+
+    #[test]
+    fn exif_rotated_jpeg_inspects_and_makes_upright_sticker() {
+        use image::ImageEncoder as _;
+
+        // 16x8 JPEG (left half red, right half blue) with EXIF Orientation 6
+        // (90° CW -> 8x16 with red on top and blue on bottom).
+        let image = image::RgbImage::from_fn(16, 8, |x, _| {
+            if x < 8 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        let mut rotated = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut rotated, 95);
+        encoder
+            .set_exif_metadata(vec![
+                0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0,
+                0, 0,
+            ])
+            .expect("sets exif");
+        encoder.encode_image(&image).expect("encodes jpeg");
+
+        assert_eq!(inspect(&rotated).expect("inspects"), (8, 16, false));
+        let sticker =
+            make(&rotated, StickerCrop::centered(8, 16), false, &[]).expect("makes sticker");
+        let decoded = image::load_from_memory(&sticker)
+            .expect("decodes sticker")
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (SIDE, SIDE));
+        let top = decoded.get_pixel(SIDE / 2, SIDE / 4);
+        let bottom = decoded.get_pixel(SIDE / 2, SIDE * 3 / 4);
+        assert!(top[0] > 200 && top[2] < 60, "red on top, got {top:?}");
+        assert!(
+            bottom[2] > 200 && bottom[0] < 60,
+            "blue on bottom, got {bottom:?}"
+        );
     }
 }

@@ -425,7 +425,7 @@ impl Worker {
                 let data = tokio::fs::read(&path)
                     .await
                     .map_err(|error| error.to_string())?;
-                let picture = image::load_from_memory(&data).map_err(|error| error.to_string())?;
+                let (picture, _) = crate::bounded_image::decode_oriented(&data)?;
                 let thumbnail = encode_jpeg(&picture.thumbnail(320, 320), 70)?;
                 // The wire declares image/jpeg, so the upload is a JPEG
                 // whatever the picked file was.
