@@ -2978,55 +2978,144 @@ fn loose_picture(message: &Message) -> bool {
     ) && message.quoted.is_none()
 }
 
-/// The run of at least [`LOOSE_ALBUM_MIN`] loose pictures holding `index`:
-/// consecutive, from one sender, on one day, each following the previous one
-/// within [`LOOSE_ALBUM_GAP`].
-fn loose_run(messages: &[Message], index: usize) -> Option<std::ops::Range<usize>> {
-    messages
-        .get(index)
-        .filter(|message| loose_picture(message))?;
-    let joins = |earlier: &Message, later: &Message| {
-        loose_picture(earlier)
-            && loose_picture(later)
-            && later.from_me == earlier.from_me
-            && later.sender == earlier.sender
-            && crate::util::day_key(later.timestamp) == crate::util::day_key(earlier.timestamp)
-            && later.timestamp.abs_diff(earlier.timestamp) <= LOOSE_ALBUM_GAP as u64
-    };
-    let mut start = index;
-    while let Some(earlier) = start.checked_sub(1).and_then(|before| messages.get(before)) {
-        if !joins(earlier, &messages[start]) {
-            break;
+/// Precomputed local calendar day, or `None` for out-of-range timestamps,
+/// matching [`crate::util::day_key`].
+type DayKey = Option<jiff::civil::Date>;
+
+/// Local calendar day for `timestamp` in `tz`, matching [`crate::util::day_key`]
+/// without re-querying the system time zone.
+fn day_key_with_tz(tz: &jiff::tz::TimeZone, timestamp: i64) -> DayKey {
+    let ts = jiff::Timestamp::from_second(timestamp).ok()?;
+    Some(tz.to_datetime(ts).date())
+}
+
+/// Cached per-conversation scroll metadata owned by [`Conversation`],
+/// validated in O(1) against [`crate::app::Messages::revision`] and the active
+/// local time zone so steady-state frames avoid scanning the history.
+pub(crate) struct ScrollIndex {
+    revision: u64,
+    zone: jiff::tz::TimeZone,
+    day_keys: Vec<DayKey>,
+    /// Row starts outside selection mode (albums collapsed into their first item).
+    row_starts: Vec<usize>,
+    /// Per-message album span outside selection mode:
+    /// - `0` when the message continues a preceding album (no row of its own);
+    /// - `end > index + 1` when an album starts here covering `index..end`;
+    /// - `index + 1` for a standalone row.
+    album_end: Vec<usize>,
+}
+
+impl ScrollIndex {
+    fn for_messages(cached: Option<Self>, messages: &crate::app::Messages) -> Self {
+        let revision = messages.revision();
+        let zone = crate::util::zone();
+        if let Some(cached) = cached
+            && cached.revision == revision
+            && cached.zone == zone
+        {
+            return cached;
         }
-        start -= 1;
+        Self::build(messages, revision, zone)
     }
-    let mut end = index + 1;
-    while let Some(later) = messages.get(end) {
-        if !joins(&messages[end - 1], later) {
-            break;
+
+    fn build(messages: &[Message], revision: u64, zone: jiff::tz::TimeZone) -> Self {
+        let day_keys: Vec<DayKey> = messages
+            .iter()
+            .map(|message| day_key_with_tz(&zone, message.timestamp))
+            .collect();
+        let (row_starts, album_end) = compute_album_layout(messages, &day_keys);
+        Self {
+            revision,
+            zone,
+            day_keys,
+            row_starts,
+            album_end,
         }
-        end += 1;
     }
-    let run = start..end;
-    (run.len() >= LOOSE_ALBUM_MIN).then_some(run)
+
+    fn album_continues(&self, index: usize) -> bool {
+        self.album_end.get(index).copied() == Some(0)
+    }
+
+    fn album_run<'a>(&self, messages: &'a [Message], start: usize) -> Option<&'a [Message]> {
+        let end = *self.album_end.get(start)?;
+        (end > start + 1).then(|| &messages[start..end])
+    }
+}
+
+/// Whether two consecutive messages can belong to the same loose photo run,
+/// given their precomputed local calendar days.
+fn loose_joins(earlier: &Message, later: &Message, earlier_day: DayKey, later_day: DayKey) -> bool {
+    loose_picture(earlier)
+        && loose_picture(later)
+        && later.from_me == earlier.from_me
+        && later.sender == earlier.sender
+        && later_day == earlier_day
+        && later.timestamp.abs_diff(earlier.timestamp) <= LOOSE_ALBUM_GAP as u64
+}
+
+/// Computes `(row_starts, album_end)` in a single linear pass outside selection
+/// mode. `loose_picture` requires `media.album.is_none()`, so loose photo runs
+/// and protocol albums are disjoint.
+fn compute_album_layout(messages: &[Message], day_keys: &[DayKey]) -> (Vec<usize>, Vec<usize>) {
+    let len = messages.len();
+    let mut row_starts = Vec::with_capacity(len);
+    let mut album_end = vec![0usize; len];
+    let mut i = 0;
+    while i < len {
+        if loose_picture(&messages[i]) {
+            let mut end = i + 1;
+            while end < len
+                && loose_joins(
+                    &messages[end - 1],
+                    &messages[end],
+                    day_keys[end - 1],
+                    day_keys[end],
+                )
+            {
+                end += 1;
+            }
+            if end - i >= LOOSE_ALBUM_MIN {
+                row_starts.push(i);
+                album_end[i] = end;
+            } else {
+                for (offset, slot) in album_end[i..end].iter_mut().enumerate() {
+                    let index = i + offset;
+                    row_starts.push(index);
+                    *slot = index + 1;
+                }
+            }
+            i = end;
+        } else if let Some(album) = album_id(&messages[i]) {
+            let first = &messages[i];
+            let first_day = day_keys[i];
+            let mut end = i + 1;
+            while end < len
+                && album_id(&messages[end]) == Some(album)
+                && messages[end].from_me == first.from_me
+                && messages[end].sender == first.sender
+                && day_keys[end] == first_day
+            {
+                end += 1;
+            }
+            row_starts.push(i);
+            album_end[i] = end;
+            i = end;
+        } else {
+            row_starts.push(i);
+            album_end[i] = i + 1;
+            i += 1;
+        }
+    }
+    (row_starts, album_end)
 }
 
 /// Whether the message at `index` is drawn in the album row of the one
 /// before it, as the list draws albums outside a selection: it then has no
 /// row of its own.
+#[cfg(test)]
 fn album_continues(messages: &[Message], index: usize) -> bool {
-    let Some(previous) = index.checked_sub(1).and_then(|before| messages.get(before)) else {
-        return false;
-    };
-    let message = &messages[index];
-    if loose_run(messages, index).is_some_and(|run| run.start < index) {
-        return true;
-    }
-    album_id(message).is_some()
-        && album_id(previous) == album_id(message)
-        && previous.from_me == message.from_me
-        && previous.sender == message.sender
-        && crate::util::day_key(previous.timestamp) == crate::util::day_key(message.timestamp)
+    ScrollIndex::build(messages, 0, crate::util::zone()).album_continues(index)
 }
 
 /// The index of the first message of each row the message list draws: the
@@ -3034,9 +3123,15 @@ fn album_continues(messages: &[Message], index: usize) -> bool {
 /// row, except an album's items outside a selection, which share their
 /// first item's.
 pub fn row_starts(messages: &[Message], selecting: bool) -> Vec<usize> {
-    (0..messages.len())
-        .filter(|&index| selecting || !album_continues(messages, index))
-        .collect()
+    if selecting {
+        return (0..messages.len()).collect();
+    }
+    let zone = crate::util::zone();
+    let day_keys: Vec<DayKey> = messages
+        .iter()
+        .map(|message| day_key_with_tz(&zone, message.timestamp))
+        .collect();
+    compute_album_layout(messages, &day_keys).0
 }
 
 /// Which of `starts`' rows draws the message at `index`.
@@ -3049,24 +3144,9 @@ pub fn row_of(starts: &[usize], index: usize) -> usize {
 
 /// The consecutive messages belonging to the album beginning at `start`.
 /// A single marked item is rendered normally because there is nothing to group.
+#[cfg(test)]
 fn album_run(messages: &[Message], start: usize) -> Option<&[Message]> {
-    let first = messages.get(start)?;
-    if let Some(run) = loose_run(messages, start) {
-        return (run.start == start).then(|| &messages[run]);
-    }
-    let album = album_id(first)?;
-    let mut end = start + 1;
-    while let Some(message) = messages.get(end) {
-        if album_id(message) != Some(album)
-            || message.from_me != first.from_me
-            || message.sender != first.sender
-            || crate::util::day_key(message.timestamp) != crate::util::day_key(first.timestamp)
-        {
-            break;
-        }
-        end += 1;
-    }
-    (end > start + 1).then_some(&messages[start..end])
+    ScrollIndex::build(messages, 0, crate::util::zone()).album_run(messages, start)
 }
 
 /// A row height to assume for a message that has not been laid out yet. Rows
@@ -3316,9 +3396,22 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     // whether that page is still on its way.
     let keep_place = conversation.keep_place.clone();
     let awaiting_older = conversation.loading_older || conversation.fetching_phone;
-    // The list's items are its rows: an album is one.
-    let starts = row_starts(&conversation.messages, app.selecting_in(&chat.id));
-    let total = starts.len();
+    // The list's items are its rows: an album is one unless selecting.
+    let selecting = app.selecting_in(&chat.id);
+    let scroll_index =
+        ScrollIndex::for_messages(conversation.scroll_index.take(), &conversation.messages);
+    let total = if selecting {
+        conversation.messages.len()
+    } else {
+        scroll_index.row_starts.len()
+    };
+    let row_index_of = |index: usize| {
+        if selecting {
+            index
+        } else {
+            row_of(&scroll_index.row_starts, index)
+        }
+    };
     // The current message: the one the cursor names, or the newest when it
     // names none, or a message that is gone. An album's item stands for its
     // row, which its first item draws.
@@ -3331,8 +3424,20 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                 .iter()
                 .position(|message| &message.id == id)
         })
-        .map(|index| starts[row_of(&starts, index)])
-        .or(starts.last().copied());
+        .map(|index| {
+            if selecting {
+                index
+            } else {
+                scroll_index.row_starts[row_of(&scroll_index.row_starts, index)]
+            }
+        })
+        .or_else(|| {
+            if selecting {
+                conversation.messages.len().checked_sub(1)
+            } else {
+                scroll_index.row_starts.last().copied()
+            }
+        });
     let cursor_id = cursor.map(|index| conversation.messages[index].id.clone());
     let typing = app.typing_in(&chat.id);
     let mut avatars = HashMap::new();
@@ -3385,10 +3490,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         account_receipts_off: app.account_receipts_off,
         poll_voting: &app.poll_voting,
         interactive_pending: &app.interactive_sending,
-        selecting: app
-            .selection
-            .as_ref()
-            .is_some_and(|(selected_chat, _)| *selected_chat == chat.id),
+        selecting,
         anchor: if conversation.loading_older || conversation.fetching_phone {
             None
         } else {
@@ -3805,9 +3907,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                         // WhatsApp marks every item in a media album with the
                         // same parent id. Only its first item owns a row; the
                         // remaining consecutive items are painted in that row.
-                        if selection.is_none()
-                            && album_continues(&conversation.messages, message_index)
-                        {
+                        if selection.is_none() && scroll_index.album_continues(message_index) {
                             rows.insert(
                                 message.id.clone(),
                                 RowHeight {
@@ -3820,7 +3920,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                         }
                         let album = selection
                             .is_none()
-                            .then(|| album_run(&conversation.messages, message_index))
+                            .then(|| scroll_index.album_run(&conversation.messages, message_index))
                             .flatten();
                         let row_contains = |id: &str| {
                             message.id == id
@@ -3834,10 +3934,9 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                         if keep_place.as_deref() == Some(message.id.as_str()) {
                             keep_top = Some(before);
                         }
-                        let new_day = previous.is_none_or(|previous| {
-                            crate::util::day_key(previous.timestamp)
-                                != crate::util::day_key(message.timestamp)
-                        });
+                        let new_day = message_index == 0
+                            || scroll_index.day_keys[message_index - 1]
+                                != scroll_index.day_keys[message_index];
                         if new_day {
                             day_separator_top = before + 8.0;
                         }
@@ -3995,12 +4094,21 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                                 {
                                     shows_sender_pictures(chat)
                                         && !message.from_me
-                                        && last_of_run(&conversation.messages, index)
+                                        && last_of_run_with_days(
+                                            &conversation.messages,
+                                            &scroll_index.day_keys,
+                                            index,
+                                        )
                                 } else {
                                     show_sender
                                 };
                                 let tailed = if palette.bubbles == theme::BubbleStyle::Messages {
-                                    last_bubble_of_run(&palette, &conversation.messages, index)
+                                    last_bubble_of_run_with_days(
+                                        &palette,
+                                        &conversation.messages,
+                                        &scroll_index.day_keys,
+                                        index,
+                                    )
                                 } else {
                                     first_in_run
                                 };
@@ -4459,7 +4567,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                                 ui.ctx(),
                                 row.inner,
                                 label,
-                                row_of(&starts, index),
+                                row_index_of(index),
                                 total,
                                 row.response.rect,
                                 None,
@@ -4742,6 +4850,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         }
     }
     conversation.rows = rows;
+    conversation.scroll_index = Some(scroll_index);
     // Keep the rows on screen where they were when rows above them changed
     // height, unless this frame scrolled on purpose (to the end, a jump, or
     // the divider) or sticks to the end, where egui keeps the offset anyway.
@@ -6239,26 +6348,54 @@ fn bubbleless(palette: &Palette, message: &Message) -> bool {
 
 /// Whether `messages[index]` ends its run: the next message is from the other
 /// side, another sender, or another day.
-fn last_of_run(messages: &[Message], index: usize) -> bool {
+fn last_of_run_with_days(messages: &[Message], day_keys: &[DayKey], index: usize) -> bool {
     let message = &messages[index];
-    messages.get(index + 1).is_none_or(|next| {
-        !same_run(message, next)
-            || crate::util::day_key(message.timestamp) != crate::util::day_key(next.timestamp)
-    })
+    messages
+        .get(index + 1)
+        .is_none_or(|next| !same_run(message, next) || day_keys[index] != day_keys[index + 1])
+}
+
+/// Whether `messages[index]` ends its run: the next message is from the other
+/// side, another sender, or another day.
+#[cfg(test)]
+fn last_of_run(messages: &[Message], index: usize) -> bool {
+    let day_keys: Vec<DayKey> = messages
+        .iter()
+        .map(|message| crate::util::day_key(message.timestamp))
+        .collect();
+    last_of_run_with_days(messages, &day_keys, index)
 }
 
 /// Whether `messages[index]` is the last bubble of its run, which Messages
 /// tails: messages drawn without one after it, a lone photo or a sticker,
 /// leave the tail to it.
-fn last_bubble_of_run(palette: &Palette, messages: &[Message], index: usize) -> bool {
+fn last_bubble_of_run_with_days(
+    palette: &Palette,
+    messages: &[Message],
+    day_keys: &[DayKey],
+    index: usize,
+) -> bool {
     let message = &messages[index];
+    let day = day_keys[index];
     !messages[index + 1..]
         .iter()
-        .take_while(|next| {
-            same_run(message, next)
-                && crate::util::day_key(message.timestamp) == crate::util::day_key(next.timestamp)
+        .enumerate()
+        .take_while(|(offset, next)| {
+            same_run(message, next) && day == day_keys[index + 1 + *offset]
         })
-        .any(|next| !bubbleless(palette, next))
+        .any(|(_, next)| !bubbleless(palette, next))
+}
+
+/// Whether `messages[index]` is the last bubble of its run, which Messages
+/// tails: messages drawn without one after it, a lone photo or a sticker,
+/// leave the tail to it.
+#[cfg(test)]
+fn last_bubble_of_run(palette: &Palette, messages: &[Message], index: usize) -> bool {
+    let day_keys: Vec<DayKey> = messages
+        .iter()
+        .map(|message| crate::util::day_key(message.timestamp))
+        .collect();
+    last_bubble_of_run_with_days(palette, messages, &day_keys, index)
 }
 
 /// Whether `next` continues the run `message` belongs to: the same side,
@@ -16504,6 +16641,213 @@ END:VCARD"
         };
         assert!(offers("pregnant", "🤰"));
         assert!(offers("thumbsup", "👍"));
+    }
+
+    #[test]
+    fn day_key_with_tz_matches_util_day_key_across_timestamps() {
+        let samples = [
+            i64::MIN,
+            -86_401,
+            -86_400,
+            -1,
+            0,
+            1_700_000_000,
+            1_774_738_799,
+            1_774_738_800,
+            1_774_746_000,
+            1_792_879_199,
+            1_792_879_200,
+            1_792_890_000,
+            i64::MAX,
+        ];
+        let system = jiff::tz::TimeZone::system();
+        for timestamp in samples {
+            assert_eq!(
+                day_key_with_tz(&system, timestamp),
+                crate::util::day_key(timestamp),
+                "system tz mismatch for timestamp {timestamp}",
+            );
+        }
+        // Deterministically verify across spring-forward and fall-back DST
+        // transitions regardless of the host's local time zone.
+        let berlin = jiff::tz::TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap();
+        let _clock = crate::util::fixed_clock::set(crate::util::fixed_clock::Clock {
+            now: 1_700_000_000,
+            zone: berlin.clone(),
+            twelve_hour: false,
+        });
+        for timestamp in samples {
+            assert_eq!(
+                day_key_with_tz(&berlin, timestamp),
+                crate::util::day_key(timestamp),
+                "berlin tz mismatch for timestamp {timestamp}",
+            );
+        }
+    }
+
+    #[test]
+    fn scroll_index_reuses_cache_and_invalidates_across_mutations() {
+        let utc = jiff::tz::TimeZone::UTC;
+        let _clock = crate::util::fixed_clock::set(crate::util::fixed_clock::Clock {
+            now: 1_700_000_000,
+            zone: utc,
+            twelve_hour: false,
+        });
+        // 2023-11-14 22:13:20 UTC
+        let base = 1_700_000_000;
+        let mut conversation = Conversation {
+            messages: ["a", "b", "c", "d", "e", "f"]
+                .iter()
+                .enumerate()
+                .map(|(i, id)| {
+                    let mut msg = album_picture(id, (i >= 4).then_some("alb"), "alice");
+                    msg.timestamp = base + i as i64 * 10;
+                    msg
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        let refresh = |conversation: &mut Conversation| -> (*const DayKey, *const usize) {
+            let index =
+                ScrollIndex::for_messages(conversation.scroll_index.take(), &conversation.messages);
+            let ptrs = (index.day_keys.as_ptr(), index.row_starts.as_ptr());
+            conversation.scroll_index = Some(index);
+            ptrs
+        };
+
+        // Steady-state cache hit reuses the exact Vec allocations in O(1).
+        let first_ptrs = refresh(&mut conversation);
+        let second_ptrs = refresh(&mut conversation);
+        assert_eq!(first_ptrs, second_ptrs);
+        {
+            let index = conversation.scroll_index.as_ref().unwrap();
+            assert_eq!(index.row_starts, row_starts(&conversation.messages, false));
+            assert_eq!(index.row_starts, [0, 4]);
+            assert_eq!(
+                index
+                    .album_run(&conversation.messages, 0)
+                    .map(<[Message]>::len),
+                Some(4)
+            );
+            assert_eq!(
+                index
+                    .album_run(&conversation.messages, 4)
+                    .map(<[Message]>::len),
+                Some(2)
+            );
+            assert!(index.album_continues(1));
+            assert!(index.album_continues(5));
+        }
+
+        // Editing a middle loose photo's caption bumps revision and breaks the loose album.
+        let before = conversation.messages.revision();
+        if let Content::Image { caption, .. } = &mut conversation.messages[2].content {
+            *caption = Some("Look".into());
+        }
+        assert_ne!(conversation.messages.revision(), before);
+        let _ = refresh(&mut conversation);
+        assert_eq!(
+            conversation.scroll_index.as_ref().unwrap().row_starts,
+            [0, 1, 2, 3, 4]
+        );
+
+        // Clearing the caption restores the loose album.
+        if let Content::Image { caption, .. } = &mut conversation.messages[2].content {
+            *caption = None;
+        }
+        let _ = refresh(&mut conversation);
+        assert_eq!(
+            conversation.scroll_index.as_ref().unwrap().row_starts,
+            [0, 4]
+        );
+
+        // Replacing a middle protocol-album item with Content::Revoked invalidates.
+        conversation.messages[5].content = Content::Revoked;
+        let _ = refresh(&mut conversation);
+        {
+            let index = conversation.scroll_index.as_ref().unwrap();
+            assert_eq!(index.row_starts, [0, 4, 5]);
+            assert!(index.album_run(&conversation.messages, 4).is_none());
+        }
+
+        // Removing a message from the middle breaks the 4-item loose album.
+        conversation.messages.remove(1);
+        let _ = refresh(&mut conversation);
+        assert_eq!(
+            conversation.scroll_index.as_ref().unwrap().row_starts,
+            [0, 1, 2, 3, 4]
+        );
+
+        // Prepending older history invalidates and shifts all row indices.
+        let mut older = album_picture("old", None, "alice");
+        older.timestamp = base - 10;
+        conversation.messages.insert(0, older);
+        let _ = refresh(&mut conversation);
+        {
+            let index = conversation.scroll_index.as_ref().unwrap();
+            assert_eq!(index.row_starts, [0, 4, 5]);
+            assert_eq!(
+                index
+                    .album_run(&conversation.messages, 0)
+                    .map(<[Message]>::len),
+                Some(4)
+            );
+        }
+
+        // Appending protocol-album items invalidates and groups them.
+        let mut tail1 = album_picture("g", Some("alb"), "alice");
+        tail1.timestamp = base + 86_400;
+        let mut tail2 = album_picture("h", Some("alb"), "alice");
+        tail2.timestamp = base + 86_410;
+        conversation.messages.push(tail1);
+        conversation.messages.push(tail2);
+        let _ = refresh(&mut conversation);
+        assert_eq!(
+            conversation
+                .scroll_index
+                .as_ref()
+                .unwrap()
+                .album_run(&conversation.messages, 6)
+                .map(<[Message]>::len),
+            Some(2)
+        );
+
+        // Shifting a timestamp across a day boundary splits the album.
+        conversation.messages[7].timestamp = base + 2 * 86_400;
+        let _ = refresh(&mut conversation);
+        {
+            let index = conversation.scroll_index.as_ref().unwrap();
+            assert_ne!(index.day_keys[6], index.day_keys[7]);
+            assert!(index.album_run(&conversation.messages, 6).is_none());
+        }
+
+        // Replacing `messages` via `std::mem::take` gets a brand-new revision.
+        let taken = std::mem::take(&mut conversation.messages);
+        let _ = refresh(&mut conversation);
+        assert!(
+            conversation
+                .scroll_index
+                .as_ref()
+                .unwrap()
+                .row_starts
+                .is_empty()
+        );
+        conversation.messages = taken;
+        let _ = refresh(&mut conversation);
+        let utc_day0 = conversation.scroll_index.as_ref().unwrap().day_keys[0];
+
+        // Changing the active local time zone invalidates via `crate::util::zone()`.
+        let shifted = jiff::tz::TimeZone::fixed(jiff::tz::offset(2));
+        let _shifted_clock = crate::util::fixed_clock::set(crate::util::fixed_clock::Clock {
+            now: 1_700_000_000,
+            zone: shifted,
+            twelve_hour: false,
+        });
+        let _ = refresh(&mut conversation);
+        let shifted_day0 = conversation.scroll_index.as_ref().unwrap().day_keys[0];
+        // 22:13 UTC + 02:00 crosses into the next local calendar day.
+        assert_ne!(utc_day0, shifted_day0);
     }
 }
 

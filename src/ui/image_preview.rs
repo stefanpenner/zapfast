@@ -3215,7 +3215,7 @@ mod tests {
         app.conversations.insert(
             "chat".into(),
             crate::app::Conversation {
-                messages: vec![row],
+                messages: vec![row].into(),
                 ..Default::default()
             },
         );
