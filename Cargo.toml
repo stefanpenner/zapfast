@@ -113,11 +113,16 @@ keyring-core = "1"
 getrandom = "0.4"
 zeroize = "1"
 rand = "0.10"
-# The updater's and link previews' HTTP client, with the proxy setting. The
-# version fastframe-update's transport takes. rustls without reqwest's
-# aws-lc-rs provider: `proxy::https_ready` installs ring's, which ureq and the
-# protocol already use.
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls-no-provider", "socks"] }
+# The updater's, link previews', and WhatsApp media HTTP client, with HTTP/2
+# multiplexing, streaming bodies, and the proxy setting. The version
+# fastframe-update's transport takes. rustls without reqwest's aws-lc-rs
+# provider: `proxy::https_ready` installs ring's, which ureq and the protocol
+# already use.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "http2", "rustls-no-provider", "socks", "stream"] }
+# Async streaming traits required by `wacore::net::HttpClient` and streaming
+# uploads. Already in the tree through `wacore` and `reqwest`.
+futures-core = { version = "0.3", default-features = false }
+futures-io = { version = "0.3", default-features = false, features = ["std"] }
 # The TLS stack behind reqwest, ureq and the protocol, for its ring provider.
 # Already in the tree at this version.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

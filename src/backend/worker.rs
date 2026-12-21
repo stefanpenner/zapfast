@@ -1484,6 +1484,7 @@ pub async fn run(
         stars_recovered,
         stars_recovering: false,
         downloads: HashSet::new(),
+        download_limiter: DownloadLimiter::new(MAX_CONCURRENT_DOWNLOADS),
         hd_upgrades: HashSet::new(),
         pending_hd_upgrades: HashSet::new(),
         status_downloads: HashSet::new(),
@@ -1916,6 +1917,111 @@ struct PendingAvatar {
     force: bool,
 }
 
+/// Maximum number of concurrent attachment downloads per account.
+const MAX_CONCURRENT_DOWNLOADS: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DownloadPriority {
+    High,
+    Normal,
+}
+
+/// Bounds concurrent attachment downloads while letting reader-initiated
+/// (`High`) clicks jump ahead of queued background (`Normal`) auto-downloads.
+#[derive(Clone)]
+struct DownloadLimiter {
+    inner: Arc<DownloadLimiterInner>,
+}
+
+struct DownloadLimiterInner {
+    limit: usize,
+    state: std::sync::Mutex<DownloadLimiterState>,
+}
+
+struct DownloadLimiterState {
+    in_flight: usize,
+    high_waiters: VecDeque<tokio::sync::oneshot::Sender<DownloadPermit>>,
+    normal_waiters: VecDeque<tokio::sync::oneshot::Sender<DownloadPermit>>,
+}
+
+struct DownloadPermit {
+    inner: Arc<DownloadLimiterInner>,
+    active: bool,
+}
+
+impl Drop for DownloadPermit {
+    fn drop(&mut self) {
+        if self.active {
+            self.inner.release();
+        }
+    }
+}
+
+impl DownloadLimiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            inner: Arc::new(DownloadLimiterInner {
+                limit: limit.max(1),
+                state: std::sync::Mutex::new(DownloadLimiterState {
+                    in_flight: 0,
+                    high_waiters: VecDeque::new(),
+                    normal_waiters: VecDeque::new(),
+                }),
+            }),
+        }
+    }
+
+    async fn acquire(&self, priority: DownloadPriority) -> DownloadPermit {
+        let rx = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.in_flight < self.inner.limit {
+                state.in_flight += 1;
+                return DownloadPermit {
+                    inner: Arc::clone(&self.inner),
+                    active: true,
+                };
+            }
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            match priority {
+                DownloadPriority::High => state.high_waiters.push_back(tx),
+                DownloadPriority::Normal => state.normal_waiters.push_back(tx),
+            }
+            rx
+        };
+        rx.await
+            .expect("download limiter sender dropped while limiter is alive")
+    }
+}
+
+impl DownloadLimiterInner {
+    fn release(self: &Arc<Self>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let Some(tx) = state
+                .high_waiters
+                .pop_front()
+                .or_else(|| state.normal_waiters.pop_front())
+            else {
+                state.in_flight = state.in_flight.saturating_sub(1);
+                return;
+            };
+            if tx.is_closed() {
+                continue;
+            }
+            let permit = DownloadPermit {
+                inner: Arc::clone(self),
+                active: true,
+            };
+            match tx.send(permit) {
+                Ok(()) => return,
+                Err(mut rejected) => {
+                    rejected.active = false;
+                }
+            }
+        }
+    }
+}
+
 struct Worker {
     /// Cached files whose removal waits for the open archive batch to
     /// commit: should it roll back, their messages still point at them.
@@ -2153,6 +2259,8 @@ struct Worker {
     stars_recovering: bool,
     /// Active attachment downloads by chat, message id, and carousel card.
     downloads: HashSet<(ChatId, String, Option<usize>)>,
+    /// Priority-aware concurrency limiter for attachment and HD downloads.
+    download_limiter: DownloadLimiter,
     /// Background HD photo upgrades currently downloading, by chat and message id.
     hd_upgrades: HashSet<(ChatId, String)>,
     /// Photos whose HD copy arrived while their standard download was in flight.
@@ -3915,20 +4023,36 @@ impl Worker {
                 abprops::web::ENABLE_WEB_CALLING,
                 abprops::web::ENABLE_WEB_GROUP_CALLING,
             ]);
+        let http_client = match super::http::ReqwestHttpClient::new() {
+            Ok(client) => Some(client),
+            Err(error) => {
+                log::warn!("falling back to ureq HTTP client: {error}");
+                None
+            }
+        };
         let builder = match crate::proxy::for_whatsapp() {
             Some(proxy) => {
                 log::info!("connecting through the proxy {}", proxy.redacted());
-                builder
-                    .with_transport_factory(crate::proxy::ProxyTransportFactory::new(proxy))
-                    .with_http_client(whatsapp_rust::http::UreqHttpClient::with_agent(
-                        crate::proxy::agent(),
-                    ))
+                let builder =
+                    builder.with_transport_factory(crate::proxy::ProxyTransportFactory::new(proxy));
+                match http_client {
+                    Some(client) => builder.with_http_client(client),
+                    None => builder.with_http_client(
+                        whatsapp_rust::http::UreqHttpClient::with_agent(crate::proxy::agent()),
+                    ),
+                }
             }
             // Every address the host resolves to is dialed, not only the first
             // one, so a network whose IPv6 does not answer still links over
             // IPv4 (#212).
-            None => builder
-                .with_transport_factory(crate::transport::HappyEyeballsTransportFactory::new()),
+            None => {
+                let builder = builder
+                    .with_transport_factory(crate::transport::HappyEyeballsTransportFactory::new());
+                match http_client {
+                    Some(client) => builder.with_http_client(client),
+                    None => builder,
+                }
+            }
         };
         let bot = builder
             // WhatsApp reads the linked-device name, version, and icon at pairing.
@@ -11677,7 +11801,17 @@ impl Worker {
             );
             return;
         };
-        let raw = self.archive.raw(&chat, &id).ok().flatten();
+        let context = match self.archive.download_context(&chat, &id) {
+            Ok(context) => context,
+            Err(error) => {
+                log::debug!("could not read download context: {error}");
+                None
+            }
+        };
+        let (raw, hd_raw, is_from_me, sender) = match context {
+            Some(ctx) => (ctx.raw, ctx.hd_raw, ctx.from_me, Some(ctx.sender)),
+            None => (None, None, false, None),
+        };
         let Some(message) = raw.and_then(|raw| wa::Message::decode_from_slice(&raw).ok()) else {
             self.downloaded(
                 chat,
@@ -11766,19 +11900,15 @@ impl Worker {
                 return;
             };
         let hd_image = if card.is_none() && base.image_message.is_set() {
-            match self.archive.hd_photo_raw(&chat, &id) {
-                Ok(Some(raw)) => match select_hd_image(&raw, manual) {
+            match hd_raw {
+                Some(raw) => match select_hd_image(&raw, manual) {
                     Ok(image) => image,
                     Err(error) => {
                         log::warn!("ignoring corrupt archived HD photo copy: {error}");
                         None
                     }
                 },
-                Ok(None) => None,
-                Err(error) => {
-                    log::debug!("could not read archived HD photo copy: {error}");
-                    None
-                }
+                None => None,
             }
         } else {
             None
@@ -11847,10 +11977,8 @@ impl Worker {
         // toward the server's rate limit (#405). A click on its bubble asks.
         let reupload = !self.sticker_downloads.contains(&(chat.clone(), id.clone()));
         let jid = Self::jid_of(&chat);
-        let row = self.archive.message(&chat, &id).ok().flatten();
-        let is_from_me = row.as_ref().is_some_and(|row| row.from_me);
-        let participant = match (&jid, &row) {
-            (Some(jid), Some(row)) if jid.is_group() => Self::jid_of(&row.sender),
+        let participant = match (&jid, sender.as_deref()) {
+            (Some(jid), Some(sender)) if jid.is_group() => Self::jid_of(sender),
             _ => None,
         };
         let mut fresh_base = base;
@@ -11922,7 +12050,14 @@ impl Worker {
                 },
             )
         });
+        let limiter = self.download_limiter.clone();
+        let priority = if manual {
+            DownloadPriority::High
+        } else {
+            DownloadPriority::Normal
+        };
         tokio::spawn(async move {
+            let _permit = limiter.acquire(priority).await;
             let cache_id = card.map_or_else(|| id.clone(), |index| format!("{id}-card-{index}"));
             let cache_path = media_path(&cache, &chat, &cache_id, &mime, file_name.as_deref());
             let named = file_name
@@ -12111,7 +12246,9 @@ impl Worker {
         let session = self.account_session;
         let chat = chat.to_owned();
         let id = parent.to_owned();
+        let limiter = self.download_limiter.clone();
         tokio::spawn(async move {
+            let _permit = limiter.acquire(DownloadPriority::Normal).await;
             let hd_mime = resolve_hd_image_mime(hd.mimetype.as_deref(), &standard_mime);
             let hd_id = hd_media_id(&id);
             let hd_cache_path = media_path(&cache, &chat, &hd_id, hd_mime, None);
@@ -24617,6 +24754,7 @@ mod receipt_tests {
             stars_recovered: true,
             stars_recovering: false,
             downloads: HashSet::new(),
+            download_limiter: DownloadLimiter::new(MAX_CONCURRENT_DOWNLOADS),
             hd_upgrades: HashSet::new(),
             pending_hd_upgrades: HashSet::new(),
             status_downloads: HashSet::new(),
@@ -32594,5 +32732,68 @@ mod extended_poll_tests {
         let mut message = wa::Message::default();
         message.poll_creation_message_v5 = MessageField::some(poll());
         assert!(matches!(classify(&message), Some(Content::Poll { .. })));
+    }
+}
+
+#[cfg(test)]
+mod download_limiter_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn high_priority_downloads_jump_ahead_of_queued_normal_downloads() {
+        let limiter = DownloadLimiter::new(1);
+        let first = limiter.acquire(DownloadPriority::Normal).await;
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let normal_limiter = limiter.clone();
+        let normal_order = Arc::clone(&order);
+        let normal = tokio::spawn(async move {
+            let _permit = normal_limiter.acquire(DownloadPriority::Normal).await;
+            normal_order.lock().unwrap().push("normal");
+        });
+        tokio::task::yield_now().await;
+
+        let high_limiter = limiter.clone();
+        let high_order = Arc::clone(&order);
+        let high = tokio::spawn(async move {
+            let _permit = high_limiter.acquire(DownloadPriority::High).await;
+            high_order.lock().unwrap().push("high");
+        });
+        tokio::task::yield_now().await;
+
+        drop(first);
+        high.await.unwrap();
+        normal.await.unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["high", "normal"]);
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_never_leaks_a_download_slot() {
+        let limiter = DownloadLimiter::new(1);
+        let first = limiter.acquire(DownloadPriority::Normal).await;
+
+        let cancelled = tokio::spawn({
+            let limiter = limiter.clone();
+            async move {
+                let _permit = limiter.acquire(DownloadPriority::High).await;
+            }
+        });
+        tokio::task::yield_now().await;
+        cancelled.abort();
+        let _ = cancelled.await;
+
+        let second = tokio::spawn({
+            let limiter = limiter.clone();
+            async move {
+                let _permit = limiter.acquire(DownloadPriority::Normal).await;
+            }
+        });
+        tokio::task::yield_now().await;
+
+        drop(first);
+        tokio::time::timeout(Duration::from_secs(2), second)
+            .await
+            .expect("slot must not leak after a cancelled waiter")
+            .unwrap();
     }
 }

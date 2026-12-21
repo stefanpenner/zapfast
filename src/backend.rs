@@ -15,6 +15,7 @@ use crate::model::{
 };
 use crate::paths::AccountDirs;
 
+pub(crate) mod http;
 pub(crate) mod picture_edit;
 
 // Re-exported so the picker can detect pasted Signal pack links.

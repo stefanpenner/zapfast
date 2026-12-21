@@ -447,25 +447,13 @@ impl Account {
         None
     }
 
-    /// Asks WhatsApp for a chat's picture again when the remembered copy is
-    /// old, so a picture changed on the phone shows without waiting out the
-    /// cache. A forced lookup shows the cached picture first, and opening the
-    /// chat again within `AVATAR_REVALIDATE` does not ask again (#1062).
+    /// Asks WhatsApp for a chat's picture again when it has not been
+    /// revalidated recently, so a picture changed on the phone shows without
+    /// waiting out the cache. Tracks freshness in memory via
+    /// `avatar_revalidations` instead of calling synchronous `path.metadata()`
+    /// on the UI thread on every chat switch, and opening the chat again within
+    /// `AVATAR_REVALIDATE` does not ask again (#1062).
     pub fn revalidate_avatar(&mut self, id: &str, full: bool, now: Instant) {
-        let remembered = if full {
-            &self.avatars_full
-        } else {
-            &self.avatars
-        };
-        let age = remembered
-            .get(id)
-            .and_then(Option::as_ref)
-            .and_then(|path| path.metadata().ok())
-            .and_then(|metadata| metadata.modified().ok())
-            .and_then(|modified| modified.elapsed().ok());
-        if age.is_some_and(|age| age < AVATAR_REVALIDATE) {
-            return;
-        }
         if self
             .avatar_revalidations
             .get(&(id.to_owned(), full))
@@ -527,5 +515,55 @@ fn resolve_wallpaper_path(dirs: &AccountDirs, settings: &mut AccountSettings) {
         .is_some_and(|path| !path.exists())
     {
         settings.wallpaper_image = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::Command;
+
+    #[test]
+    fn revalidate_avatar_uses_in_memory_timestamps_without_disk_stat() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = AppDirs::under(dir.path()).as_account();
+        let (backend, mut commands) = Backend::recording();
+        let mut account = Account::new(
+            AccountId::from("1"),
+            dirs,
+            AccountSettings::default(),
+            backend,
+        );
+        let chat = "alice@s.whatsapp.net";
+        // Point to a non-existent file to verify revalidation never relies on disk metadata.
+        account.avatars.insert(
+            chat.into(),
+            Some(dir.path().join("does-not-exist-on-disk.jpg")),
+        );
+
+        let drain = |commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>| {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter_map(|cmd| match cmd {
+                    Command::FetchAvatar { id, full, force } => Some((id, full, force)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let t0 = Instant::now();
+        account.revalidate_avatar(chat, false, t0);
+        assert_eq!(drain(&mut commands), [(chat.to_owned(), false, true)]);
+
+        // Re-opening within AVATAR_REVALIDATE skips without sending another command.
+        account.revalidate_avatar(chat, false, t0 + Duration::from_secs(60));
+        assert_eq!(drain(&mut commands), []);
+
+        // Full-size avatar is tracked independently.
+        account.revalidate_avatar(chat, true, t0 + Duration::from_secs(60));
+        assert_eq!(drain(&mut commands), [(chat.to_owned(), true, true)]);
+
+        // Once AVATAR_REVALIDATE elapses, revalidation fires again.
+        account.revalidate_avatar(chat, false, t0 + AVATAR_REVALIDATE);
+        assert_eq!(drain(&mut commands), [(chat.to_owned(), false, true)]);
     }
 }

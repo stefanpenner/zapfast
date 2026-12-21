@@ -608,7 +608,7 @@ fn post(
             let caption_height = caption
                 .as_ref()
                 .map_or(0.0, |caption| caption_height(ui, &palette, inner, caption));
-            let path = media.path.as_deref().filter(|path| path.is_file());
+            let path = media.path.as_deref();
             let room = vec2(inner.width(), (inner.height() - caption_height).max(0.0));
             // A picture and its caption sit together in the card's middle;
             // a picture of unknown size fills the room.
@@ -625,10 +625,25 @@ fn post(
                 Rect::from_center_size(pos2(inner.center().x, top + picture.y / 2.0), picture);
             match path {
                 Some(path) => {
-                    ui.put(
-                        picture_area,
-                        widgets::file_image(ui, path).fit_to_exact_size(picture_area.size()),
-                    );
+                    let image =
+                        widgets::file_image(ui, path).fit_to_exact_size(picture_area.size());
+                    if image.load_for_size(ui.ctx(), picture_area.size()).is_err() {
+                        missing(
+                            ui,
+                            &palette,
+                            picture_area,
+                            MissingMedia {
+                                failed: true,
+                                downloading: gettext(locale, "Downloading the picture…"),
+                                could_not: gettext(locale, "Could not download the picture"),
+                                try_again: gettext(locale, "Try again"),
+                            },
+                            &status.id,
+                            actions,
+                        );
+                    } else {
+                        ui.put(picture_area, image);
+                    }
                 }
                 None => missing(
                     ui,
@@ -653,7 +668,7 @@ fn post(
             let caption_height = caption
                 .as_ref()
                 .map_or(0.0, |caption| caption_height(ui, &palette, inner, caption));
-            let path = media.path.as_deref().filter(|path| path.is_file());
+            let path = media.path.as_deref();
             let room = vec2(inner.width(), (inner.height() - caption_height).max(0.0));
             let playing = path.and_then(|_| app.video.status(&status.id));
             // The decoded frame knows the clip's shape; until then the size
