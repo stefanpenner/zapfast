@@ -107,6 +107,75 @@ fn status_audience(
     }
 }
 
+struct PreparedStatusImage {
+    jpeg: Vec<u8>,
+    thumbnail: Vec<u8>,
+    width: u32,
+    height: u32,
+    reoriented: bool,
+}
+
+/// Decodes a status picture with its EXIF orientation applied and prepares
+/// the upright JPEG and thumbnail WhatsApp expects on the wire. Unrotated
+/// JPEGs keep their original bytes untouched.
+fn prepare_status_image_bytes(data: Vec<u8>) -> Result<PreparedStatusImage, String> {
+    let is_jpeg = image::guess_format(&data).ok() == Some(image::ImageFormat::Jpeg);
+    let (picture, orientation) = crate::bounded_image::decode_oriented(&data)?;
+    let reoriented = orientation != image::metadata::Orientation::NoTransforms;
+    let thumbnail = encode_jpeg(&picture.thumbnail(320, 320), 70)?;
+    // The wire declares image/jpeg, so the upload is a JPEG whatever the
+    // picked file was; unrotated JPEGs keep their original bytes.
+    let jpeg = if is_jpeg && !reoriented {
+        data
+    } else {
+        encode_jpeg(&picture, 90)?
+    };
+    Ok(PreparedStatusImage {
+        jpeg,
+        thumbnail,
+        width: picture.width(),
+        height: picture.height(),
+        reoriented,
+    })
+}
+
+/// Returns the local file path and byte size to archive for a posted status
+/// picture. Unrotated picks keep their original path untouched; pictures whose
+/// EXIF orientation was baked in are cached as the upright JPEG so our own
+/// status viewer renders the same orientation recipients received.
+async fn store_local_status_image(
+    dir: &Path,
+    me: &str,
+    id: &str,
+    original: PathBuf,
+    reoriented_jpeg: Option<&[u8]>,
+) -> (PathBuf, u64) {
+    let Some(jpeg) = reoriented_jpeg else {
+        let size = tokio::fs::metadata(&original)
+            .await
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        return (original, size);
+    };
+    let cached = media_path(dir, me, id, "image/jpeg", None);
+    let write = async {
+        tokio::fs::create_dir_all(dir).await?;
+        tokio::fs::write(&cached, jpeg).await
+    }
+    .await;
+    match write {
+        Ok(()) => (cached, jpeg.len() as u64),
+        Err(error) => {
+            log::warn!("could not cache oriented status image: {error}");
+            let size = tokio::fs::metadata(&original)
+                .await
+                .map(|meta| meta.len())
+                .unwrap_or(0);
+            (original, size)
+        }
+    }
+}
+
 impl Worker {
     /// Reads the live statuses from the archive and hands them to the
     /// Updates page. Statuses older than their 24 hours are forgotten first.
@@ -420,17 +489,23 @@ impl Worker {
         let options = whatsapp_rust::StatusSendOptions::default().with_privacy(privacy);
         let session = self.account_session;
         let commands = self.commands.clone();
+        let dir = self.dirs.media_cache_dir();
+        let me = self.me();
         tokio::spawn(async move {
             let send = async {
                 let data = tokio::fs::read(&path)
                     .await
                     .map_err(|error| error.to_string())?;
-                let (picture, _) = crate::bounded_image::decode_oriented(&data)?;
-                let thumbnail = encode_jpeg(&picture.thumbnail(320, 320), 70)?;
-                // The wire declares image/jpeg, so the upload is a JPEG
-                // whatever the picked file was.
-                let jpeg = encode_jpeg(&picture, 90)?;
-                let (width, height) = (picture.width(), picture.height());
+                let PreparedStatusImage {
+                    jpeg,
+                    thumbnail,
+                    width,
+                    height,
+                    reoriented,
+                } = tokio::task::spawn_blocking(move || prepare_status_image_bytes(data))
+                    .await
+                    .map_err(|error| error.to_string())??;
+                let local_jpeg = reoriented.then(|| jpeg.clone());
                 let upload = client
                     .upload(jpeg, MediaType::Image, UploadOptions::default())
                     .await
@@ -440,16 +515,18 @@ impl Worker {
                     .send_image(upload, thumbnail, caption.as_deref(), &recipients, options)
                     .await
                     .map_err(|error| error.to_string())?;
-                Ok::<_, String>((sent, width, height))
+                Ok::<_, String>((sent, local_jpeg, width, height))
             }
             .await;
             let command = match send {
-                Ok((sent, width, height)) => {
-                    let size = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                Ok((sent, local_jpeg, width, height)) => {
+                    let id = sent.message_id.to_string();
+                    let (local_path, size) =
+                        store_local_status_image(&dir, &me, &id, path, local_jpeg.as_deref()).await;
                     Command::StatusPosted {
                         session,
                         attempt,
-                        id: sent.message_id.to_string(),
+                        id,
                         content: Content::Image {
                             caption,
                             media: Media {
@@ -458,7 +535,7 @@ impl Worker {
                                 width: Some(width),
                                 height: Some(height),
                                 album: None,
-                                path: Some(path),
+                                path: Some(local_path),
                                 state: Default::default(),
                             },
                             motion: None,
@@ -693,5 +770,132 @@ mod tests {
             status_audience(Mode::DENY_LIST, &saved, &excluded, &[], unmapped),
             Err(NoAudience::Unmatched)
         );
+    }
+
+    #[tokio::test]
+    async fn status_image_preparation_applies_exif_orientation_and_rejects_bad_inputs() {
+        use image::ImageEncoder as _;
+
+        // 32x16 wide image: left half red, right half blue.
+        let raw_img = image::RgbImage::from_fn(32, 16, |x, _| {
+            if x < 16 {
+                image::Rgb([240, 20, 20])
+            } else {
+                image::Rgb([20, 20, 240])
+            }
+        });
+        let exif_bytes = |tag: u8| {
+            vec![
+                0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, tag, 0, 0, 0, 0, 0,
+                0, 0,
+            ]
+        };
+        let make_exif_jpeg = |tag: u8| {
+            let mut jpeg = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95);
+            encoder
+                .set_exif_metadata(exif_bytes(tag))
+                .expect("sets EXIF orientation");
+            encoder.encode_image(&raw_img).expect("encodes JPEG");
+            jpeg
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = dir.path().join("cache");
+
+        // Orientation 1 (identity): JPEG bytes pass through untouched and the
+        // local status entry keeps the original picked path.
+        let orient1 = make_exif_jpeg(1);
+        let original1 = dir.path().join("upright.jpg");
+        std::fs::write(&original1, &orient1).expect("writes orient 1");
+        let prepared1 = prepare_status_image_bytes(orient1.clone()).expect("prepares orient 1");
+        assert!(!prepared1.reoriented);
+        assert_eq!(prepared1.jpeg, orient1);
+        assert_eq!((prepared1.width, prepared1.height), (32, 16));
+        let thumb1 = image::load_from_memory(&prepared1.thumbnail).expect("decodes thumb 1");
+        assert!(thumb1.width() > thumb1.height());
+        let (local1, size1) =
+            store_local_status_image(&cache, "me@s.whatsapp.net", "s1", original1.clone(), None)
+                .await;
+        assert_eq!(local1, original1);
+        assert_eq!(size1, orient1.len() as u64);
+        assert!(
+            !cache.exists(),
+            "unrotated status writes no extra cache copy"
+        );
+
+        // Orientation 6 (90° CW): 32x16 -> 16x32, red on top, blue on bottom.
+        // The local status copy is cached as the upright JPEG.
+        let orient6 = make_exif_jpeg(6);
+        let original6 = dir.path().join("rotated.jpg");
+        std::fs::write(&original6, &orient6).expect("writes orient 6");
+        let prepared6 = prepare_status_image_bytes(orient6).expect("prepares orient 6");
+        assert!(prepared6.reoriented);
+        assert_eq!((prepared6.width, prepared6.height), (16, 32));
+        let decoded6 = image::load_from_memory(&prepared6.jpeg)
+            .expect("decodes baked orient 6")
+            .to_rgb8();
+        assert_eq!(decoded6.dimensions(), (16, 32));
+        assert!(decoded6.get_pixel(8, 4)[0] > 180 && decoded6.get_pixel(8, 4)[2] < 80);
+        assert!(decoded6.get_pixel(8, 28)[2] > 180 && decoded6.get_pixel(8, 28)[0] < 80);
+        let thumb6 = image::load_from_memory(&prepared6.thumbnail)
+            .expect("decodes thumb 6")
+            .to_rgb8();
+        assert!(thumb6.height() > thumb6.width());
+        let top6 = thumb6.get_pixel(thumb6.width() / 2, thumb6.height() / 4);
+        let bottom6 = thumb6.get_pixel(thumb6.width() / 2, thumb6.height() * 3 / 4);
+        assert!(top6[0] > 180 && top6[2] < 80);
+        assert!(bottom6[2] > 180 && bottom6[0] < 80);
+
+        let (local6, size6) = store_local_status_image(
+            &cache,
+            "me@s.whatsapp.net",
+            "s6",
+            original6.clone(),
+            Some(&prepared6.jpeg),
+        )
+        .await;
+        assert_ne!(local6, original6);
+        assert_eq!(local6.extension().and_then(|ext| ext.to_str()), Some("jpg"));
+        assert_eq!(size6, prepared6.jpeg.len() as u64);
+        assert_eq!(
+            std::fs::read(&local6).expect("reads cached status"),
+            prepared6.jpeg
+        );
+
+        // Non-JPEG with EXIF Orientation 6 encodes to an upright portrait JPEG.
+        let mut png_bytes = Vec::new();
+        let mut png_encoder = image::codecs::png::PngEncoder::new(&mut png_bytes);
+        png_encoder
+            .set_exif_metadata(exif_bytes(6))
+            .expect("sets PNG EXIF orientation");
+        png_encoder
+            .write_image(&raw_img, 32, 16, image::ExtendedColorType::Rgb8)
+            .expect("encodes PNG");
+        let prepared_png = prepare_status_image_bytes(png_bytes).expect("prepares oriented PNG");
+        assert!(prepared_png.reoriented);
+        assert_eq!((prepared_png.width, prepared_png.height), (16, 32));
+        assert_eq!(&prepared_png.jpeg[..2], &[0xff, 0xd8]);
+
+        // Decode errors: corrupt bytes and oversized pixel bombs both fail cleanly.
+        assert!(prepare_status_image_bytes(b"not an image".to_vec()).is_err());
+
+        let mut bomb = Vec::new();
+        let tiny = image::RgbaImage::new(8, 8);
+        image::codecs::png::PngEncoder::new(&mut bomb)
+            .write_image(&tiny, 8, 8, image::ExtendedColorType::Rgba8)
+            .expect("encodes seed PNG");
+        let side = 30_001u32;
+        bomb[16..20].copy_from_slice(&side.to_be_bytes());
+        bomb[20..24].copy_from_slice(&side.to_be_bytes());
+        let mut crc = u32::MAX;
+        for byte in &bomb[12..29] {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ ((crc & 1).wrapping_neg() & 0xedb8_8320);
+            }
+        }
+        bomb[29..33].copy_from_slice(&(!crc).to_be_bytes());
+        assert!(prepare_status_image_bytes(bomb).is_err());
     }
 }
