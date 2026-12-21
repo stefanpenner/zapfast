@@ -727,17 +727,17 @@ pub fn apply(ctx: &egui::Context, palette: &Palette) {
     style.spacing.menu_margin = egui::Margin::same(6);
     style.spacing.window_margin = egui::Margin::same(16);
     style.spacing.scroll = egui::style::ScrollStyle {
-        bar_width: 8.0,
-        floating_width: 6.0,
+        bar_width: 7.0,
+        floating_width: 4.5,
         floating_allocated_width: 0.0,
         handle_min_length: 28.0,
         bar_inner_margin: 3.0,
-        bar_outer_margin: 2.0,
+        bar_outer_margin: 3.0,
         dormant_background_opacity: 0.0,
         dormant_handle_opacity: 0.0,
         active_background_opacity: 0.0,
-        active_handle_opacity: 0.55,
-        interact_handle_opacity: 0.85,
+        active_handle_opacity: 0.28,
+        interact_handle_opacity: 0.55,
         foreground_color: true,
         ..egui::style::ScrollStyle::floating()
     };

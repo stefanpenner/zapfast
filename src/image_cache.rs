@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 /// Decoded pixels kept resident, in bytes. Anything the current frame drew is
 /// always kept, so this only bounds what has scrolled away. A count would
 /// hold a hundred small thumbnails and a hundred full photos alike.
-pub(crate) const BUDGET: usize = 48 * 1024 * 1024;
+pub(crate) const BUDGET: usize = 192 * 1024 * 1024;
 
 /// What an image counts against [`BUDGET`] until its decoder reports its size
 /// ([`sized`]): one still loading, or one decoded by egui_extras' own loaders
@@ -175,7 +175,7 @@ pub fn forget(ctx: &egui::Context, uri: &str) {
 }
 
 /// Forgets the images that have not been drawn for the longest, until the
-/// rest fit in the budget (48 MiB of decoded pixels).
+/// rest fit in the budget (192 MiB of decoded pixels).
 ///
 /// Images the current frame drew are never forgotten, so a frame that shows
 /// more than the budget holds does not reload them on the next one.

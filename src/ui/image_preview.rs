@@ -3,7 +3,8 @@
 //! card a sticker is shown on by itself.
 
 use egui::{
-    Align, CornerRadius, Frame, Layout, Margin, Rect, Sense, Stroke, UiBuilder, Vec2, pos2, vec2,
+    Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, Sense, Stroke, UiBuilder, Vec2,
+    pos2, vec2,
 };
 
 use std::path::Path;
@@ -29,6 +30,223 @@ const STRIP_PAD: f32 = 4.0;
 const VIEWER_TEXTURE_OPTIONS: egui::TextureOptions =
     egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
 
+/// Duration of smooth double-click and button/keyboard zoom transitions.
+const ZOOM_ANIM_DURATION: f64 = 0.13;
+/// How long the bottom-center zoom HUD pill stays at full opacity before fading.
+const ZOOM_HUD_HOLD: f64 = 0.60;
+/// Fade-out tail of the zoom HUD pill (total lifetime ~900 ms).
+const ZOOM_HUD_FADE: f64 = 0.30;
+/// Horizontal trackpad swipe distance (logical pts) required to step items.
+const SWIPE_THRESHOLD: f32 = 55.0;
+/// Post-step swipe cooldown so trackpad inertia does not skip multiple items.
+const SWIPE_COOLDOWN: f64 = 0.28;
+/// Idle window after which a partial swipe accumulator resets.
+const SWIPE_IDLE_RESET: f64 = 0.18;
+
+/// Frosted theater chrome colors for the full-window media viewer.
+struct TheaterChrome {
+    backdrop: Color32,
+    bar_fill: Color32,
+    title_fade: Color32,
+    hairline: Stroke,
+}
+
+fn theater_chrome(palette: &theme::Palette) -> TheaterChrome {
+    if palette.dark {
+        TheaterChrome {
+            backdrop: Color32::from_rgba_unmultiplied(11, 16, 20, 242),
+            bar_fill: Color32::from_rgba_unmultiplied(18, 25, 31, 218),
+            title_fade: Color32::from_rgb(18, 25, 31),
+            hairline: Stroke::new(1.0, Color32::from_white_alpha(16)),
+        }
+    } else {
+        TheaterChrome {
+            backdrop: Color32::from_rgba_unmultiplied(244, 246, 248, 244),
+            bar_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 228),
+            title_fade: Color32::WHITE,
+            hairline: Stroke::new(1.0, Color32::from_black_alpha(18)),
+        }
+    }
+}
+
+/// Converts a texture's physical pixel dimensions into logical UI points so
+/// 100% zoom is true 1:1 physical pixels on HiDPI / Retina displays.
+fn logical_pixels(physical: Vec2, ppp: f32) -> Vec2 {
+    if ppp.is_finite() && ppp > 0.0 {
+        physical / ppp
+    } else {
+        physical
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ZoomAnim {
+    start_time: f64,
+    duration: f64,
+    from_scale: f32,
+    to_scale: f32,
+    from_offset: Vec2,
+    from_point: Vec2,
+    to_point: Vec2,
+}
+
+#[derive(Clone, Debug)]
+struct ViewerZoomState {
+    item: (String, String, Option<usize>, String),
+    target_scale: f32,
+    drawn_scale: f32,
+    anim: Option<ZoomAnim>,
+}
+
+#[derive(Clone, Debug)]
+struct ZoomHud {
+    label: String,
+    shown_at: f64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SwipeState {
+    accum: f32,
+    last_event: f64,
+    cooldown_until: f64,
+}
+
+fn zoom_state_id() -> egui::Id {
+    egui::Id::unique("image-preview-zoom-state")
+}
+
+fn zoom_hud_id() -> egui::Id {
+    egui::Id::unique("image-preview-zoom-hud")
+}
+
+fn swipe_state_id() -> egui::Id {
+    egui::Id::unique("image-preview-swipe")
+}
+
+fn strip_target_id() -> egui::Id {
+    egui::Id::unique("viewer-strip-target")
+}
+
+fn record_zoom_hud(
+    ctx: &egui::Context,
+    locale: crate::i18n::Locale,
+    preview: &PreviewState,
+    now: f64,
+) {
+    let label = if preview.is_fit() {
+        crate::i18n::gettext(locale, "Fit").into_owned()
+    } else {
+        format!("{:.0}%", preview.zoom() * 100.0)
+    };
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            zoom_hud_id(),
+            ZoomHud {
+                label,
+                shown_at: now,
+            },
+        );
+    });
+}
+
+fn paint_zoom_hud(ui: &egui::Ui, stage: Rect, now: f64) {
+    let Some(hud) = ui
+        .ctx()
+        .data(|data| data.get_temp::<ZoomHud>(zoom_hud_id()))
+    else {
+        return;
+    };
+    let elapsed = (now - hud.shown_at).max(0.0);
+    let total = ZOOM_HUD_HOLD + ZOOM_HUD_FADE;
+    if elapsed >= total {
+        ui.ctx()
+            .data_mut(|data| data.remove::<ZoomHud>(zoom_hud_id()));
+        return;
+    }
+    let alpha = if elapsed <= ZOOM_HUD_HOLD {
+        1.0
+    } else {
+        ((total - elapsed) / ZOOM_HUD_FADE).clamp(0.0, 1.0) as f32
+    };
+    let galley = ui.painter().layout_no_wrap(
+        hud.label,
+        theme::semibold(12.5),
+        Color32::from_white_alpha((245.0 * alpha).round() as u8),
+    );
+    let size = galley.size() + vec2(22.0, 12.0);
+    let rect = Rect::from_center_size(pos2(stage.center().x, stage.bottom() - 28.0), size);
+    let radius = rect.height() / 2.0;
+    ui.painter().rect_filled(
+        rect,
+        radius,
+        Color32::from_rgba_unmultiplied(18, 22, 26, (212.0 * alpha).round() as u8),
+    );
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, Color32::from_white_alpha((34.0 * alpha).round() as u8)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(
+            rect.center().x - galley.size().x / 2.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
+        galley,
+        Color32::WHITE,
+    );
+    ui.ctx().request_repaint();
+}
+
+/// Handles two-finger horizontal trackpad swipes over the stage when the
+/// picture is fitted and the album has more than one item.
+fn swipe_navigation(
+    ui: &mut egui::Ui,
+    stage: Rect,
+    preview: &PreviewState,
+    strip: bool,
+    actions: &mut Vec<Action>,
+) {
+    if !strip || !preview.is_fit() || !ui.rect_contains_pointer(stage) {
+        return;
+    }
+    let now = ui.input(|input| input.time);
+    let mut state = ui
+        .ctx()
+        .data(|data| data.get_temp::<SwipeState>(swipe_state_id()))
+        .unwrap_or_default();
+    let delta = ui.input_mut(|input| {
+        let delta = input.smooth_scroll_delta;
+        if delta.x != 0.0 && delta.x.abs() >= delta.y.abs() {
+            input.smooth_scroll_delta.x = 0.0;
+            delta.x
+        } else {
+            0.0
+        }
+    });
+    if delta == 0.0 {
+        return;
+    }
+    if now >= state.cooldown_until {
+        if now - state.last_event > SWIPE_IDLE_RESET {
+            state.accum = 0.0;
+        }
+        state.accum += delta;
+        state.last_event = now;
+        if state.accum <= -SWIPE_THRESHOLD {
+            actions.push(Action::ViewerStep(1));
+            state.accum = 0.0;
+            state.cooldown_until = now + SWIPE_COOLDOWN;
+        } else if state.accum >= SWIPE_THRESHOLD {
+            actions.push(Action::ViewerStep(-1));
+            state.accum = 0.0;
+            state.cooldown_until = now + SWIPE_COOLDOWN;
+        }
+    }
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(swipe_state_id(), state));
+}
+
 /// The viewer's `Modal`, the layer it is drawn on.
 pub(crate) fn modal_id() -> egui::Id {
     egui::Id::unique("image-preview")
@@ -47,12 +265,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         // Nothing on screen: the strip centres on the current item again the
         // next time the viewer opens, whatever it was left on.
         ctx.data_mut(|data| {
-            data.remove::<(String, String, Option<usize>)>(egui::Id::unique("viewer-strip-centred"))
+            data.remove::<(String, String, Option<usize>)>(egui::Id::unique(
+                "viewer-strip-centred",
+            ));
+            data.remove::<f32>(strip_target_id());
+            data.remove::<ViewerZoomState>(zoom_state_id());
+            data.remove::<ZoomHud>(zoom_hud_id());
+            data.remove::<SwipeState>(swipe_state_id());
         });
         return;
     };
     let album = std::mem::take(&mut app.viewer_media);
     let palette = app.palette;
+    let chrome = theater_chrome(&palette);
     // The album the viewer browses, and where this picture sits in it.
     let position = preview.position(&album);
     let item = position.and_then(|index| album.get(index));
@@ -78,20 +303,28 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .fixed_pos(screen.min);
     let response = egui::Modal::new(modal_id())
         .area(area)
-        .frame(egui::Frame::new().fill(palette.overlay))
-        .backdrop_color(palette.shadow)
+        .frame(egui::Frame::NONE)
+        .backdrop_color(Color32::TRANSPARENT)
         .show(ctx, |ui| {
             // Sized to the window with no margin around it, so the field runs
             // edge to edge.
             ui.set_min_size(screen.size());
             let window = Rect::from_min_size(screen.min, screen.size());
-            ui.painter().rect_filled(window, 0.0, palette.overlay);
+            ui.painter().rect_filled(window, 0.0, chrome.backdrop);
             // Claimed first, so every control drawn over it wins the click.
             // What reaches this is a click on the empty field, which closes the
             // viewer, as it does on the phone. It only takes clicks: focusable,
             // it would be a nameless first stop, before Close.
             let (_, backdrop) = ui.allocate_exact_size(window.size(), Sense::CLICK);
             let (header_rect, stage, strip_rect) = panes(window, strip);
+
+            // Frosted translucent header bar with a subtle bottom hairline.
+            ui.painter().rect_filled(header_rect, 0.0, chrome.bar_fill);
+            ui.painter().hline(
+                header_rect.x_range(),
+                header_rect.bottom() - 0.5,
+                chrome.hairline,
+            );
 
             // Inset from the window's edges, so the title does not touch the
             // left one and the close button keeps clear of the right.
@@ -115,6 +348,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 clip,
                 &mut actions,
             );
+
+            swipe_navigation(ui, stage, &preview, strip, &mut actions);
 
             let mut body = ui.new_child(UiBuilder::new().max_rect(stage));
             body.set_clip_rect(stage);
@@ -157,12 +392,23 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &mut actions,
                 );
                 if still_draw.ready {
-                    prefetch_neighbors(app, ui.ctx(), &mut preview, &chat, &album, position);
+                    prefetch_neighbors(
+                        app,
+                        ui.ctx(),
+                        &mut preview,
+                        &chat,
+                        &album,
+                        position,
+                        &mut actions,
+                    );
                 }
                 still_draw.drawn
             };
             if let Some((drawn, field)) = drawn {
                 field_click(ui, field, drawn, &mut actions);
+            }
+            if !clip {
+                paint_zoom_hud(ui, stage, ui.input(|input| input.time));
             }
             if strip {
                 navigation_overlay(ui, stage, &palette, app.locale, clip, &mut actions);
@@ -593,7 +839,7 @@ fn header(
                         &title,
                         theme::semibold(14.0),
                         palette.text,
-                        palette.overlay,
+                        theater_chrome(&palette).title_fade,
                     );
                 });
                 if show_hd {
@@ -705,28 +951,21 @@ struct StillDraw {
     ready: bool,
 }
 
+/// Fallback decoded RGBA byte estimate when declared dimensions are absent
+/// from the loaded conversation (e.g. older archive album items): 16 MiB
+/// (~2048×2048 RGBA), avoiding any disk I/O on the UI thread.
+const DEFAULT_ESTIMATED_TEXTURE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Estimated decoded RGBA byte size of a neighbor photo, read from the loaded
-/// conversation's declared dimensions when available, or from the file header
-/// alone without decoding pixels. Returns `None` when dimensions are unknown
-/// or unreadable so prefetch never guesses past [`PREFETCH_BUDGET`].
-fn estimated_texture_bytes(
-    app: &App,
-    chat: &str,
-    neighbor: &MediaItem,
-    path: &Path,
-) -> Option<usize> {
-    let (width, height) = declared_dimensions(app, chat, &neighbor.id, neighbor.card)
-        .map(|size| (size.x as u32, size.y as u32))
-        .or_else(|| {
-            image::ImageReader::open(path)
-                .ok()?
-                .with_guessed_format()
-                .ok()?
-                .into_dimensions()
-                .ok()
-        })?;
+/// conversation's declared dimensions when available, or [`DEFAULT_ESTIMATED_TEXTURE_BYTES`]
+/// when dimensions are absent so the UI thread never performs disk I/O.
+fn estimated_texture_bytes(app: &App, chat: &str, neighbor: &MediaItem) -> Option<usize> {
+    let Some(size) = declared_dimensions(app, chat, &neighbor.id, neighbor.card) else {
+        return Some(DEFAULT_ESTIMATED_TEXTURE_BYTES);
+    };
+    let (width, height) = (size.x as u32, size.y as u32);
     if width == 0 || height == 0 {
-        return None;
+        return Some(DEFAULT_ESTIMATED_TEXTURE_BYTES);
     }
     usize::try_from(width)
         .ok()?
@@ -734,9 +973,10 @@ fn estimated_texture_bytes(
         .checked_mul(4)
 }
 
-/// Pre-uploads the `[next, prev]` downloaded photo neighbors in the album so
-/// stepping with the arrow keys renders immediately without waiting on disk,
-/// decoding, or mipmap generation.
+/// Pre-uploads the `[next, prev]` downloaded photo neighbors in the album (and
+/// triggers automatic network downloads for immediate undownloaded neighbors
+/// when `auto_download` is enabled) so stepping with the arrow keys or trackpad
+/// swipe renders immediately without waiting on disk, decoding, or network.
 ///
 /// Initiates prefetching and touches neighbors only once per active photo,
 /// within [`PREFETCH_BUDGET`], so subsequent frames never re-pin unseen
@@ -748,6 +988,7 @@ fn prefetch_neighbors(
     chat: &str,
     album: &[MediaItem],
     position: Option<usize>,
+    actions: &mut Vec<Action>,
 ) {
     if let Some(pending) = preview.prefetch_pending_mut() {
         if pending.is_empty() {
@@ -787,12 +1028,40 @@ fn prefetch_neighbors(
             continue;
         }
         let Some(path) = neighbor.path.as_deref() else {
+            // Pre-download immediate neighbor photos when auto-download is
+            // enabled so they are already local before stepping to them.
+            if app.settings.auto_download
+                && !chat.is_empty()
+                && !neighbor.id.is_empty()
+                && app
+                    .viewer_media_state
+                    .get(&neighbor.id)
+                    .is_none_or(|state| matches!(state, crate::model::MediaState::Idle))
+            {
+                let allowed = app
+                    .conversations
+                    .get(chat)
+                    .and_then(|conversation| conversation.message(&neighbor.id))
+                    .and_then(|row| media_for(&row.content, neighbor.card))
+                    .is_none_or(|media| {
+                        matches!(media.state, crate::model::MediaState::Idle)
+                            && media.is_within_download_limit()
+                    });
+                if allowed {
+                    actions.push(Action::Download {
+                        manual: false,
+                        card: neighbor.card,
+                        chat: chat.to_owned(),
+                        message: neighbor.id.clone(),
+                    });
+                }
+            }
             continue;
         };
         if crate::model::gallery_kind_for_path(path) != Some(crate::model::GalleryKind::Photo) {
             continue;
         }
-        let Some(bytes) = estimated_texture_bytes(app, chat, neighbor, path) else {
+        let Some(bytes) = estimated_texture_bytes(app, chat, neighbor) else {
             continue;
         };
         let Some(next_total) = planned_bytes.checked_add(bytes) else {
@@ -921,7 +1190,8 @@ fn paint_loading_placeholder(
             egui::Image::new(scaled_uri.clone()).load_for_size(ui.ctx(), canvas)
     {
         crate::image_cache::touch(ui.ctx(), &scaled_uri);
-        let size = display_size(texture.size, canvas, preview.is_fit(), preview.zoom());
+        let logical = logical_pixels(texture.size, ppp);
+        let size = display_size(logical, canvas, preview.is_fit(), preview.zoom());
         let rect = snap_preview_rect(Rect::from_center_size(stage.center(), size), preview, ppp);
         ui.painter()
             .image(texture.id, rect, full_uv, egui::Color32::WHITE);
@@ -941,7 +1211,12 @@ fn paint_loading_placeholder(
             crate::image_cache::touch(ui.ctx(), &uri);
             let rect = match declared_size {
                 Some(original) => {
-                    let size = display_size(original, canvas, preview.is_fit(), preview.zoom());
+                    let size = display_size(
+                        logical_pixels(original, ppp),
+                        canvas,
+                        preview.is_fit(),
+                        preview.zoom(),
+                    );
                     Rect::from_center_size(stage.center(), size)
                 }
                 None => fit_within(texture.size, stage),
@@ -962,7 +1237,7 @@ fn paint_loading_placeholder(
                 .load_for_size(ui.ctx(), canvas)
     {
         crate::image_cache::touch(ui.ctx(), prev_uri);
-        let size = display_size(texture.size, canvas, true, 1.0);
+        let size = display_size(logical_pixels(texture.size, ppp), canvas, true, 1.0);
         let rect = snap_preview_rect(Rect::from_center_size(stage.center(), size), preview, ppp);
         ui.painter()
             .image(texture.id, rect, full_uv, egui::Color32::WHITE);
@@ -1018,51 +1293,148 @@ fn still(
     let image = crate::ui::widgets::file_image(ui, path).texture_options(VIEWER_TEXTURE_OPTIONS);
     match image.load_for_size(ui.ctx(), canvas) {
         Ok(egui::load::TexturePoll::Ready { texture }) => {
-            preview.set_held_photo(crate::util::image_uri(path));
-            let old_size = display_size(texture.size, canvas, preview.is_fit(), preview.zoom());
-            if preview.is_fit() && texture.size.x > 0.0 {
-                preview.set_fit_scale(old_size.x / texture.size.x);
+            let current_uri = crate::util::image_uri(path);
+            preview.set_held_photo(current_uri.clone());
+            let ppp = ui.ctx().pixels_per_point();
+            let logical_size = logical_pixels(texture.size, ppp);
+            let fitted_size = display_size(logical_size, canvas, true, 1.0);
+            if logical_size.x > 0.0 {
+                preview.set_fit_scale(fitted_size.x / logical_size.x);
             }
+            let target_scale = preview.scale();
+            let target_size = display_size(logical_size, canvas, preview.is_fit(), preview.zoom());
+            let item_key = (
+                chat.to_owned(),
+                message.to_owned(),
+                preview.card(),
+                current_uri,
+            );
+            let mut zstate = ui
+                .ctx()
+                .data(|data| data.get_temp::<ViewerZoomState>(zoom_state_id()))
+                .filter(|state| state.item == item_key)
+                .unwrap_or_else(|| {
+                    ui.ctx()
+                        .data_mut(|data| data.remove::<ZoomHud>(zoom_hud_id()));
+                    ViewerZoomState {
+                        item: item_key,
+                        target_scale,
+                        drawn_scale: target_scale,
+                        anim: None,
+                    }
+                });
             let scroll_id = ui.make_persistent_id(egui::IdSalt::new("image-preview-scroll"));
             let trackpad = app.scrolling.from_trackpad();
             let pending_offset = crate::ui::widgets::take_scroll_offset(ui.ctx(), scroll_id);
+            let prev_drawn_size = logical_size * zstate.drawn_scale;
             let current_offset = pending_offset.unwrap_or_else(|| {
                 let raw = egui::scroll_area::State::load(ui.ctx(), scroll_id)
                     .map(|state| state.clamped_offset())
                     .unwrap_or(Vec2::ZERO);
-                let limit = (canvas.max(old_size) - canvas).max(Vec2::ZERO);
+                let limit = (canvas.max(prev_drawn_size) - canvas).max(Vec2::ZERO);
                 raw.clamp(Vec2::ZERO, limit)
             });
+            let now = ui.input(|input| input.time);
             // Read before the scroll area, which would otherwise take the
             // wheel. Resize and anchor the scroll offset on the SAME frame so
             // pinch and wheel zoom stay locked under the pointer with zero lag.
-            let (size, forced_offset) = if let Some((factor, pointer)) =
+            let (size, forced_offset, animating) = if let Some((factor, pointer)) =
                 zoom_input(ui, stage, trackpad)
             {
+                if zstate.anim.take().is_some() {
+                    preview.set_zoom(zstate.drawn_scale);
+                }
+                let before_size = prev_drawn_size;
                 preview.zoom_by(factor);
-                let new_size = display_size(texture.size, canvas, preview.is_fit(), preview.zoom());
+                let new_scale = preview.scale();
+                let new_size = display_size(logical_size, canvas, preview.is_fit(), preview.zoom());
                 let anchored = crate::image_preview::anchored_offset(
                     canvas,
-                    old_size,
+                    before_size,
                     new_size,
                     current_offset,
                     pointer,
                     pointer,
                 );
-                (new_size, Some(anchored))
+                zstate.target_scale = new_scale;
+                zstate.drawn_scale = new_scale;
+                record_zoom_hud(ui.ctx(), app.locale, preview, now);
+                (new_size, Some(anchored), false)
             } else {
-                (old_size, pending_offset)
+                // Header buttons and keyboard shortcuts mutate `preview`
+                // between frames: detect target changes and smoothly ease
+                // around the viewport center on the same frame.
+                if (target_scale - zstate.target_scale).abs() > 1e-4 {
+                    zstate.anim = Some(ZoomAnim {
+                        start_time: now,
+                        duration: ZOOM_ANIM_DURATION,
+                        from_scale: zstate.drawn_scale,
+                        to_scale: target_scale,
+                        from_offset: current_offset,
+                        from_point: canvas / 2.0,
+                        to_point: canvas / 2.0,
+                    });
+                    zstate.target_scale = target_scale;
+                    record_zoom_hud(ui.ctx(), app.locale, preview, now);
+                }
+                // Cancel any running zoom ease if the user starts panning.
+                if zstate.anim.is_some()
+                    && ui.input(|input| {
+                        (input.pointer.primary_down() && input.pointer.is_decidedly_dragging())
+                            || input.smooth_scroll_delta.length_sq() > 0.0
+                    })
+                {
+                    zstate.anim = None;
+                }
+                if let Some(anim) = zstate.anim {
+                    let raw_t = ((now - anim.start_time) / anim.duration).clamp(0.0, 1.0) as f32;
+                    let ease = 1.0 - (1.0 - raw_t).powi(3);
+                    let cur_scale = anim.from_scale + (anim.to_scale - anim.from_scale) * ease;
+                    let from_size = logical_size * anim.from_scale;
+                    let cur_size = logical_size * cur_scale;
+                    let cur_target = anim.from_point + (anim.to_point - anim.from_point) * ease;
+                    let cur_offset = crate::image_preview::anchored_offset(
+                        canvas,
+                        from_size,
+                        cur_size,
+                        anim.from_offset,
+                        anim.from_point,
+                        cur_target,
+                    );
+                    zstate.drawn_scale = cur_scale;
+                    let still_running = raw_t < 1.0;
+                    if still_running {
+                        ui.ctx().request_repaint();
+                    } else {
+                        zstate.anim = None;
+                    }
+                    (cur_size, Some(cur_offset), still_running)
+                } else {
+                    zstate.drawn_scale = target_scale;
+                    (target_size, pending_offset, false)
+                }
             };
+            let overflows_stage = size.x > canvas.x + 0.5 || size.y > canvas.y + 0.5;
             let area = egui::ScrollArea::both()
                 .id_salt("image-preview-scroll")
                 .auto_shrink([false, false])
-                // egui drags only on touch screens by default.
+                // egui drags only on touch screens by default; only grab when
+                // the zoomed photo actually overflows the stage.
                 .scroll_source(egui::scroll_area::ScrollSource {
-                    drag: egui::scroll_area::DragScroll::Always,
+                    drag: if overflows_stage {
+                        egui::scroll_area::DragScroll::Always
+                    } else {
+                        egui::scroll_area::DragScroll::Never
+                    },
                     ..Default::default()
-                })
-                .on_hover_cursor(egui::CursorIcon::Grab)
-                .on_drag_cursor(egui::CursorIcon::Grabbing);
+                });
+            let area = if overflows_stage {
+                area.on_hover_cursor(egui::CursorIcon::Grab)
+                    .on_drag_cursor(egui::CursorIcon::Grabbing)
+            } else {
+                area.on_hover_cursor(egui::CursorIcon::Default)
+                    .on_drag_cursor(egui::CursorIcon::Default)
+            };
             let area = match forced_offset {
                 Some(anchored) => area.scroll_offset(anchored),
                 None => area,
@@ -1075,8 +1447,11 @@ fn still(
                         let (allocated, image_response) =
                             ui.allocate_exact_size(size, egui::Sense::click());
                         image_response.widget_info(|| egui::WidgetInfo::new(egui::Role::Image));
-                        let photo_rect =
-                            snap_preview_rect(allocated, preview, ui.ctx().pixels_per_point());
+                        let photo_rect = if animating {
+                            allocated
+                        } else {
+                            snap_preview_rect(allocated, preview, ppp)
+                        };
                         if ui.is_rect_visible(photo_rect) {
                             ui.painter().image(
                                 texture.id,
@@ -1125,22 +1500,14 @@ fn still(
                 .inner
             });
             let (picture, double_clicked) = output.inner;
-            // A double click switches between fitting the window and 1:1
-            // original size (or 2x for small photos that already fit at 1:1),
-            // opening with the clicked point in the middle.
+            // A double click smoothly toggles between fitting the window and
+            // 1:1 physical pixels (or 2x for small photos that already fit at
+            // 1:1), gliding the clicked point to the middle of the stage.
             if let Some(pos) = double_clicked {
+                let from_scale = zstate.drawn_scale;
+                let from_offset = output.state.clamped_offset();
                 if preview.is_fit() {
                     let target_zoom = if preview.scale() >= 0.99 { 2.0 } else { 1.0 };
-                    let target_size = display_size(texture.size, canvas, false, target_zoom);
-                    let anchored = crate::image_preview::anchored_offset(
-                        canvas,
-                        size,
-                        target_size,
-                        output.state.clamped_offset(),
-                        pos - stage.min,
-                        canvas / 2.0,
-                    );
-                    crate::ui::widgets::scroll_offset_later(ui.ctx(), scroll_id, anchored);
                     if target_zoom > 1.0 {
                         preview.set_zoom(target_zoom);
                     } else {
@@ -1149,7 +1516,22 @@ fn still(
                 } else {
                     preview.fit();
                 }
+                let next_target = preview.scale();
+                zstate.target_scale = next_target;
+                zstate.anim = Some(ZoomAnim {
+                    start_time: now,
+                    duration: ZOOM_ANIM_DURATION,
+                    from_scale,
+                    to_scale: next_target,
+                    from_offset,
+                    from_point: pos - stage.min,
+                    to_point: canvas / 2.0,
+                });
+                record_zoom_hud(ui.ctx(), app.locale, preview, now);
+                ui.ctx().request_repaint();
             }
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(zoom_state_id(), zstate));
             // The part of the picture the scroll area leaves on screen, and the
             // field around it that is not a scroll bar.
             let overflows = [
@@ -1481,8 +1863,11 @@ fn strip_bar(
     actions: &mut Vec<Action>,
 ) {
     let palette = app.palette;
+    let chrome = theater_chrome(&palette);
     let is_current = |item: &MediaItem| (item.id.as_str(), item.card) == current;
-    ui.painter().rect_filled(rect, 0.0, palette.shadow);
+    ui.painter().rect_filled(rect, 0.0, chrome.bar_fill);
+    ui.painter()
+        .hline(rect.x_range(), rect.top() + 0.5, chrome.hairline);
     let inner = rect.shrink2(vec2(STRIP_PAD, STRIP_PAD));
     // Only the room the row cannot fill becomes padding. Adding half the width
     // on each side whatever the row needs made the content wider than the
@@ -1506,44 +1891,84 @@ fn strip_bar(
     if moved {
         ui.ctx().data_mut(|data| data.insert_temp(centred, key));
     }
-    let target_offset = moved
-        .then(|| album.iter().position(is_current))
-        .flatten()
-        .map(|index| {
-            let item_center = pad + index as f32 * pitch + THUMB * 0.5;
-            let max_scroll = (total_width - inner.width()).max(0.0);
-            (item_center - inner.width() * 0.5).clamp(0.0, max_scroll)
-        });
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
-    // The app style floats scrollbars over content. This strip needs the bar
-    // under the thumbs, with a handle that is not the same colour as its rail.
+    let strip_scroll_id = child.make_persistent_id(egui::IdSalt::new("viewer-strip"));
+    let mut forced_offset: Option<f32> = None;
+    if moved && let Some(index) = album.iter().position(is_current) {
+        let item_center = pad + index as f32 * pitch + THUMB * 0.5;
+        let max_scroll = (total_width - inner.width()).max(0.0);
+        let target = (item_center - inner.width() * 0.5).clamp(0.0, max_scroll);
+        if last.is_none() {
+            // Jump immediately when the viewer first opens.
+            forced_offset = Some(target);
+            ui.ctx()
+                .data_mut(|data| data.remove::<f32>(strip_target_id()));
+        } else {
+            // Smoothly lerp when stepping between photos.
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(strip_target_id(), target));
+        }
+    }
+    if forced_offset.is_none()
+        && let Some(target) = ui
+            .ctx()
+            .data(|data| data.get_temp::<f32>(strip_target_id()))
+    {
+        let user_scrolling = ui.rect_contains_pointer(rect)
+            && ui.input(|input| {
+                input.smooth_scroll_delta.length_sq() > 0.0 || input.pointer.primary_down()
+            });
+        if user_scrolling {
+            ui.ctx()
+                .data_mut(|data| data.remove::<f32>(strip_target_id()));
+        } else {
+            let current_x = egui::scroll_area::State::load(ui.ctx(), strip_scroll_id)
+                .map(|state| state.clamped_offset().x)
+                .unwrap_or(target);
+            if (target - current_x).abs() < 0.75 {
+                forced_offset = Some(target);
+                ui.ctx()
+                    .data_mut(|data| data.remove::<f32>(strip_target_id()));
+            } else {
+                let dt = ui.input(|input| input.stable_dt.min(0.05));
+                let factor = 1.0 - (-18.0 * dt).exp();
+                forced_offset = Some(current_x + (target - current_x) * factor);
+                ui.ctx().request_repaint();
+            }
+        }
+    }
+    // Thin floating overlay scrollbar over the strip with no clunky rail.
     {
         let scroll = &mut child.spacing_mut().scroll;
-        scroll.floating = false;
-        scroll.bar_width = 6.0;
-        scroll.bar_inner_margin = 3.0;
+        scroll.floating = true;
+        scroll.bar_width = 5.0;
+        scroll.floating_width = 4.0;
+        scroll.floating_allocated_width = 0.0;
+        scroll.bar_inner_margin = 2.0;
         scroll.bar_outer_margin = 2.0;
         scroll.foreground_color = true;
     }
     let area = egui::ScrollArea::horizontal()
         .id_salt("viewer-strip")
         .auto_shrink([false, false]);
-    let area = match target_offset {
+    let area = match forced_offset {
         Some(offset) => area.horizontal_scroll_offset(offset),
         None => area,
     };
     area.show_viewport(&mut child, |ui, viewport| {
-        let (strip_rect, _) = ui.allocate_exact_size(vec2(total_width, THUMB), Sense::hover());
+        let strip_h = inner.height().max(THUMB);
+        let (strip_rect, _) = ui.allocate_exact_size(vec2(total_width, strip_h), Sense::hover());
         if album.is_empty() {
             return;
         }
+        let thumb_top = strip_rect.center().y - THUMB * 0.5;
         let first = (((viewport.min.x - pad) / pitch).floor() as isize - 2)
             .clamp(0, album.len().saturating_sub(1) as isize) as usize;
         let last = (((viewport.max.x - pad) / pitch).ceil() as isize + 2)
             .clamp(0, album.len().saturating_sub(1) as isize) as usize;
         for (index, item) in album.iter().enumerate().take(last + 1).skip(first) {
             let x = strip_rect.min.x + pad + index as f32 * pitch;
-            let thumb_rect = Rect::from_min_size(pos2(x, strip_rect.min.y), Vec2::splat(THUMB));
+            let thumb_rect = Rect::from_min_size(pos2(x, thumb_top), Vec2::splat(THUMB));
             let response = ui.interact(
                 thumb_rect,
                 ui.scope_id().with(("strip-thumb", index)),
@@ -1588,17 +2013,18 @@ fn strip_bar(
 /// Where a strip tile's picture comes from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Tile {
-    /// The thumbnail the archive stored with the message: already the 56 px the
-    /// strip wants.
+    /// The thumbnail the archive stored with the message.
     Stored,
-    /// A small poster generated from the downloaded file off the UI thread.
+    /// A crisp scaled decode generated from the downloaded file off the UI thread.
     Downloaded,
     /// The message's kind icon while neither a stored preview nor a file is available.
     Icon,
 }
 
 fn tile_of(item: &MediaItem) -> Tile {
-    if item.thumbnail.is_some() {
+    if !item.video && item.path.is_some() {
+        Tile::Downloaded
+    } else if item.thumbnail.is_some() {
         Tile::Stored
     } else if item.path.is_some() {
         Tile::Downloaded
@@ -1745,12 +2171,24 @@ mod tile_tests {
         }
     }
 
-    /// Exercise the generated tile's actual painted mesh, for both source orientations.
+    /// Exercise the generated tile's actual painted mesh, for both source orientations:
+    /// downloaded photos center-crop (`aspect-fill`) into the full square tile without
+    /// letterboxing or stretching.
     #[test]
     fn downloaded_thumbnail_paint_preserves_aspect_ratio() {
         let dir = tempfile::tempdir().unwrap();
-        for (width, height, expected) in [(160, 80, vec2(56.0, 28.0)), (80, 160, vec2(28.0, 56.0))]
-        {
+        for (width, height, expected_uv) in [
+            (
+                160,
+                80,
+                Rect::from_min_max(pos2(0.25, 0.0), pos2(0.75, 1.0)),
+            ),
+            (
+                80,
+                160,
+                Rect::from_min_max(pos2(0.0, 0.25), pos2(1.0, 0.75)),
+            ),
+        ] {
             let path = dir.path().join(format!("{width}x{height}.png"));
             image::RgbImage::from_pixel(width, height, image::Rgb([80, 120, 180]))
                 .save(&path)
@@ -1792,16 +2230,26 @@ mod tile_tests {
                     let painted = output
                         .shapes
                         .iter()
-                        .find(|shape| shape.shape.texture_id() == texture)
-                        .expect("the generated thumbnail is painted")
-                        .shape
-                        .visual_bounding_rect();
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Rect(shape)
+                                if shape
+                                    .brush
+                                    .as_ref()
+                                    .is_some_and(|brush| brush.fill_texture_id == texture) =>
+                            {
+                                Some(shape)
+                            }
+                            _ => None,
+                        })
+                        .expect("the generated thumbnail is painted");
+                    assert_eq!(painted.rect, rect);
+                    assert_eq!(painted.corner_radius, CornerRadius::same(6));
+                    let crop = painted.brush.as_ref().unwrap().uv;
                     assert!(
-                        (painted.width() - expected.x).abs() < 0.1
-                            && (painted.height() - expected.y).abs() < 0.1,
-                        "{painted:?}"
+                        (crop.min - expected_uv.min).length() < 0.01
+                            && (crop.max - expected_uv.max).length() < 0.01,
+                        "{width}x{height}: {crop:?} != {expected_uv:?}"
                     );
-                    assert_eq!(painted.center(), rect.center());
                     output.textures_delta.clear();
                     break;
                 }
@@ -1815,10 +2263,11 @@ mod tile_tests {
         }
     }
 
-    /// Missing stored previews use downloaded photos and videos before falling back to icons.
+    /// Downloaded photos prefer a crisp scaled decode over the low-res archived
+    /// thumbnail; videos still prefer their stored poster before decoding a frame.
     #[test]
     fn a_tile_prefers_the_stored_thumbnail_then_the_downloaded_file() {
-        let stored = MediaItem {
+        let downloaded_photo = MediaItem {
             card: None,
             id: "m1".into(),
             timestamp: 0,
@@ -1829,19 +2278,58 @@ mod tile_tests {
             sender: String::new(),
             sender_name: None,
         };
-        assert_eq!(tile_of(&stored), Tile::Stored);
-        let file_only = MediaItem {
-            thumbnail: None,
-            ..stored.clone()
+        assert_eq!(tile_of(&downloaded_photo), Tile::Downloaded);
+        let stored_photo = MediaItem {
+            path: None,
+            ..downloaded_photo.clone()
         };
-        assert_eq!(tile_of(&file_only), Tile::Downloaded);
-        let clip = MediaItem {
+        assert_eq!(tile_of(&stored_photo), Tile::Stored);
+        let stored_video = MediaItem {
             video: true,
-            ..file_only
+            ..downloaded_photo.clone()
         };
-        assert_eq!(tile_of(&clip), Tile::Downloaded);
-        let missing = MediaItem { path: None, ..clip };
+        assert_eq!(tile_of(&stored_video), Tile::Stored);
+        let file_video = MediaItem {
+            thumbnail: None,
+            ..stored_video
+        };
+        assert_eq!(tile_of(&file_video), Tile::Downloaded);
+        let missing = MediaItem {
+            path: None,
+            ..file_video
+        };
         assert_eq!(tile_of(&missing), Tile::Icon);
+    }
+}
+
+/// Center-crops `image` (`aspect-fill`) into the rounded square `rect`.
+fn paint_cover_square(ui: &egui::Ui, image: egui::Image<'_>, texture_size: Vec2, rect: Rect) {
+    let size = texture_size.max(Vec2::splat(1.0));
+    let uv = Vec2::splat(size.min_elem()) / size;
+    image
+        .uv(Rect::from_center_size(pos2(0.5, 0.5), uv))
+        .corner_radius(6.0)
+        .paint_at(ui, rect);
+}
+
+fn paint_stored_thumb(ui: &egui::Ui, chat: &str, item: &MediaItem, rect: Rect) -> bool {
+    let Some(bytes) = item.thumbnail.as_deref() else {
+        return false;
+    };
+    // A carousel's cards share their message's id, and each has its
+    // own preview, so the card is part of the key too.
+    let key = match item.card {
+        Some(card) => super::conversation::carousel_thumbnail_key(&item.id, card),
+        None => item.id.clone(),
+    };
+    let image = egui::Image::new(thumbnail_uri(ui.ctx(), chat, &key, bytes));
+    if let Ok(egui::load::TexturePoll::Ready { texture }) =
+        image.load_for_size(ui.ctx(), rect.size())
+    {
+        paint_cover_square(ui, image, texture.size, rect);
+        true
+    } else {
+        false
     }
 }
 
@@ -1853,32 +2341,14 @@ fn thumb(
     rect: Rect,
     current: bool,
 ) {
-    ui.painter().rect_filled(rect, 6.0, palette.surface_hover);
+    let draw_rect = if current { rect.expand(1.5) } else { rect };
+    ui.painter()
+        .rect_filled(draw_rect, 6.0, palette.surface_hover);
     match tile_of(item) {
         // A message id is only unique inside its chat, and the image cache
         // keeps the first bytes for a URI, so the chat has to be part of it.
         Tile::Stored => {
-            if let Some(bytes) = item.thumbnail.as_deref() {
-                // A carousel's cards share their message's id, and each has its
-                // own preview, so the card is part of the key too.
-                let key = match item.card {
-                    Some(card) => super::conversation::carousel_thumbnail_key(&item.id, card),
-                    None => item.id.clone(),
-                };
-                let image = egui::Image::new(thumbnail_uri(ui.ctx(), chat, &key, bytes));
-                if let Ok(egui::load::TexturePoll::Ready { texture }) =
-                    image.load_for_size(ui.ctx(), rect.size())
-                {
-                    // Match the info panel's square thumbnails: crop the longer
-                    // side instead of stretching the whole picture into the tile.
-                    let size = texture.size.max(Vec2::splat(1.0));
-                    let uv = Vec2::splat(size.min_elem()) / size;
-                    image
-                        .uv(Rect::from_center_size(pos2(0.5, 0.5), uv))
-                        .corner_radius(6.0)
-                        .paint_at(ui, rect);
-                }
-            }
+            paint_stored_thumb(ui, chat, item, draw_rect);
         }
         Tile::Downloaded if !item.video => {
             if let Some(path) = item.path.as_deref() {
@@ -1890,45 +2360,46 @@ fn thumb(
                 crate::image_cache::touch(ui.ctx(), &uri);
                 let image = egui::Image::new(uri);
                 if let Ok(egui::load::TexturePoll::Ready { texture }) =
-                    image.load_for_size(ui.ctx(), rect.size())
+                    image.load_for_size(ui.ctx(), draw_rect.size())
                 {
-                    let fitted = fit_within(texture.size, rect);
-                    image.corner_radius(6.0).paint_at(ui, fitted);
-                } else {
-                    theme::paint_icon(ui, Icon::Image, rect, 22.0, palette.secondary);
+                    paint_cover_square(ui, image, texture.size, draw_rect);
+                } else if !paint_stored_thumb(ui, chat, item, draw_rect) {
+                    theme::paint_icon(ui, Icon::Image, draw_rect, 22.0, palette.secondary);
                 }
-            } else {
-                theme::paint_icon(ui, Icon::Image, rect, 22.0, palette.secondary);
+            } else if !paint_stored_thumb(ui, chat, item, draw_rect) {
+                theme::paint_icon(ui, Icon::Image, draw_rect, 22.0, palette.secondary);
             }
         }
         Tile::Downloaded => {
             let generated = item.path.as_deref().and_then(|path| {
-                match crate::animation::frame(ui, path, rect, false) {
+                match crate::animation::frame(ui, path, draw_rect, false) {
                     crate::animation::Frame::Ready(texture) => Some(texture),
                     _ => None,
                 }
             });
             if let Some(texture) = generated.as_ref() {
-                let fitted = fit_within(texture.resolution_vec2(), rect);
-                egui::Image::from_texture(texture)
-                    .corner_radius(6.0)
-                    .paint_at(ui, fitted);
+                paint_cover_square(
+                    ui,
+                    egui::Image::from_texture(texture),
+                    texture.resolution_vec2(),
+                    draw_rect,
+                );
             } else {
-                theme::paint_icon(ui, Icon::Video, rect, 22.0, palette.secondary);
+                theme::paint_icon(ui, Icon::Video, draw_rect, 22.0, palette.secondary);
             }
         }
         Tile::Icon => {
             theme::paint_icon(
                 ui,
                 if item.video { Icon::Video } else { Icon::Image },
-                rect,
+                draw_rect,
                 22.0,
                 palette.secondary,
             );
         }
     }
     if item.video {
-        let disc = Rect::from_center_size(rect.center(), Vec2::splat(18.0));
+        let disc = Rect::from_center_size(draw_rect.center(), Vec2::splat(18.0));
         ui.painter()
             .circle_filled(disc.center(), 9.0, palette.shadow);
         // Over the thumbnail, so it stays light in either theme.
@@ -1936,16 +2407,20 @@ fn thumb(
     }
     if current {
         ui.painter().rect_stroke(
-            rect,
+            draw_rect,
             CornerRadius::same(6),
             Stroke::new(2.0, palette.accent),
             egui::StrokeKind::Inside,
         );
+    } else if !ui.rect_contains_pointer(rect) {
+        ui.painter()
+            .rect_filled(draw_rect, 6.0, Color32::from_black_alpha(30));
     }
 }
 
 /// Previous and next buttons stay at the viewer stage edges while the pointer
-/// is over the stage. Over a clip the arrow keys seek, so its tooltips name no key.
+/// is over the stage, fading smoothly in and out. Over a clip the arrow keys
+/// seek, so its tooltips name no key.
 fn navigation_overlay(
     ui: &mut egui::Ui,
     area: Rect,
@@ -1960,7 +2435,14 @@ fn navigation_overlay(
     if band.height() < DIAMETER || band.width() < 2.0 * DIAMETER {
         return;
     }
-    if ui.input(|input| input.pointer.hover_pos()).is_none() || !ui.rect_contains_pointer(band) {
+    let visible =
+        ui.input(|input| input.pointer.hover_pos()).is_some() && ui.rect_contains_pointer(band);
+    let opacity = ui.ctx().animate_bool_with_time(
+        egui::Id::unique("image-preview-nav-opacity"),
+        visible,
+        0.14,
+    );
+    if opacity <= 0.01 {
         return;
     }
     let inset = INSET.min((band.width() - 2.0 * DIAMETER) / 2.0);
@@ -1969,6 +2451,17 @@ fn navigation_overlay(
     } else {
         ("Previous (Left arrow)", "Next (Right arrow)")
     };
+    let bg = if palette.dark {
+        Color32::from_rgba_unmultiplied(24, 32, 39, (215.0 * opacity).round() as u8)
+    } else {
+        Color32::from_rgba_unmultiplied(255, 255, 255, (225.0 * opacity).round() as u8)
+    };
+    let hover = if palette.dark {
+        Color32::from_rgba_unmultiplied(40, 50, 58, (240.0 * opacity).round() as u8)
+    } else {
+        palette.surface_hover.gamma_multiply(opacity)
+    };
+    let fg = palette.text.gamma_multiply(opacity);
     for (right, icon, hint, step) in [
         (false, Icon::ChevronLeft, previous, -1i8),
         (true, Icon::ChevronRight, next, 1i8),
@@ -1989,9 +2482,9 @@ fn navigation_overlay(
                     ui,
                     icon,
                     DIAMETER,
-                    palette.overlay.gamma_multiply(0.85),
-                    palette.surface_hover,
-                    palette.text,
+                    bg,
+                    hover,
+                    fg,
                     crate::i18n::gettext(locale, hint).as_ref(),
                 )
                 .clicked()
@@ -2717,8 +3210,9 @@ mod tests {
 
         let drain_prefetch = |app: &App, preview: &mut PreviewState, pos: usize| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut actions = Vec::new();
             loop {
-                prefetch_neighbors(app, &ctx, preview, "chat", &album, Some(pos));
+                prefetch_neighbors(app, &ctx, preview, "chat", &album, Some(pos), &mut actions);
                 if preview
                     .prefetch_pending_mut()
                     .as_ref()
@@ -2748,7 +3242,16 @@ mod tests {
         // `egui::Image::load_for_size` must hit the `#0` GPU texture cache in O(1)
         // without touching disk or re-decoding.
         std::fs::remove_file(&p1).unwrap();
-        prefetch_neighbors(&app, &ctx, &mut preview, "chat", &album, Some(2));
+        let mut actions = Vec::new();
+        prefetch_neighbors(
+            &app,
+            &ctx,
+            &mut preview,
+            "chat",
+            &album,
+            Some(2),
+            &mut actions,
+        );
         assert!(matches!(
             egui::Image::new(uri1.clone())
                 .texture_options(VIEWER_TEXTURE_OPTIONS)
@@ -2787,24 +3290,8 @@ mod tests {
                 .unwrap();
             path
         };
-        // Write a minimal valid PNG header declaring 4096x3072 (48 MiB RGBA)
-        // without allocating a 36 MiB buffer in the test.
-        let make_header_png = |name: &str, width: u32, height: u32| {
-            let path = dir.path().join(name);
-            let mut bytes = Vec::with_capacity(33);
-            bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
-            bytes.extend_from_slice(&13u32.to_be_bytes());
-            bytes.extend_from_slice(b"IHDR");
-            bytes.extend_from_slice(&width.to_be_bytes());
-            bytes.extend_from_slice(&height.to_be_bytes());
-            bytes.extend_from_slice(&[8, 2, 0, 0, 0]);
-            bytes.extend_from_slice(&[0, 0, 0, 0]);
-            std::fs::write(&path, bytes).unwrap();
-            path
-        };
         let huge_declared = make_png("huge-declared.png", [10, 20, 30]);
         let active = make_png("active.png", [40, 50, 60]);
-        let huge_header = make_header_png("huge-header.png", 4096, 3072);
         let mid_next = make_png("mid-next.png", [70, 80, 90]);
         let mid_prev = make_png("mid-prev.png", [100, 110, 120]);
         let small = make_png("small.png", [130, 140, 150]);
@@ -2824,11 +3311,11 @@ mod tests {
             "chat".into(),
             crate::app::Conversation {
                 messages: vec![
-                    // 4096x3072 = 48 MiB RGBA > 24 MiB PREFETCH_BUDGET
-                    declared_image("m-huge-declared", &huge_declared, 4096, 3072),
-                    // 2048x2048 = 16 MiB RGBA each -> 1 fits, 2 exceed 24 MiB
-                    declared_image("m-mid-prev", &mid_prev, 2048, 2048),
-                    declared_image("m-mid-next", &mid_next, 2048, 2048),
+                    // 6144x4608 = 108 MiB RGBA > 96 MiB PREFETCH_BUDGET
+                    declared_image("m-huge-declared", &huge_declared, 6144, 4608),
+                    // 4096x4096 = 64 MiB RGBA each -> 1 fits (64 <= 96), 2 exceed 96 MiB
+                    declared_image("m-mid-prev", &mid_prev, 4096, 4096),
+                    declared_image("m-mid-next", &mid_next, 4096, 4096),
                 ]
                 .into(),
                 ..Default::default()
@@ -2849,25 +3336,29 @@ mod tests {
         let ctx = egui::Context::default();
         crate::bounded_image::install(&ctx);
 
-        // 1. Two 4096x3072 (48 MiB each = 96 MiB) neighbors are both skipped
-        //    (one via declared dimensions, one via PNG header fallback).
+        // 1. A 6144x4608 (108 MiB) declared neighbor exceeds the 96 MiB budget
+        //    and is skipped without touching disk.
         let huge_album = vec![
             item("m-huge-declared", &huge_declared),
             item("m-active", &active),
-            item("m-huge-header", &huge_header),
         ];
         let mut preview = PreviewState::new(Some(active.clone()), "chat".into(), "m-active".into());
-        prefetch_neighbors(&app, &ctx, &mut preview, "chat", &huge_album, Some(1));
+        let mut actions = Vec::new();
+        prefetch_neighbors(
+            &app,
+            &ctx,
+            &mut preview,
+            "chat",
+            &huge_album,
+            Some(1),
+            &mut actions,
+        );
         assert!(!crate::image_cache::is_resident(
             &ctx,
             &crate::util::image_uri(&huge_declared)
         ));
-        assert!(!crate::image_cache::is_resident(
-            &ctx,
-            &crate::util::image_uri(&huge_header)
-        ));
 
-        // 2. Cumulative budget: two 16 MiB neighbors exceed 24 MiB together,
+        // 2. Cumulative budget: two 64 MiB neighbors exceed 96 MiB together,
         //    so only `next` prefetches and `prev` is skipped.
         let mid_album = vec![
             item("m-mid-prev", &mid_prev),
@@ -2877,7 +3368,15 @@ mod tests {
         preview.show_album_item(Some(active.clone()), "m-active".into(), None);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            prefetch_neighbors(&app, &ctx, &mut preview, "chat", &mid_album, Some(1));
+            prefetch_neighbors(
+                &app,
+                &ctx,
+                &mut preview,
+                "chat",
+                &mid_album,
+                Some(1),
+                &mut actions,
+            );
             if preview
                 .prefetch_pending_mut()
                 .as_ref()
@@ -2905,7 +3404,15 @@ mod tests {
         preview.show_album_item(Some(active.clone()), "m-active".into(), None);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
-            prefetch_neighbors(&app, &ctx, &mut preview, "chat", &small_album, Some(0));
+            prefetch_neighbors(
+                &app,
+                &ctx,
+                &mut preview,
+                "chat",
+                &small_album,
+                Some(0),
+                &mut actions,
+            );
             if preview
                 .prefetch_pending_mut()
                 .as_ref()
@@ -2925,7 +3432,15 @@ mod tests {
         let mut advance = ctx.run_ui(egui::RawInput::default(), |_| {});
         advance.textures_delta.clear();
         let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
-            prefetch_neighbors(&app, &ctx, &mut preview, "chat", &small_album, Some(0));
+            prefetch_neighbors(
+                &app,
+                &ctx,
+                &mut preview,
+                "chat",
+                &small_album,
+                Some(0),
+                &mut actions,
+            );
             crate::image_cache::include(&ctx, "bytes://active-heavy", b"heavy");
             crate::image_cache::sized(&ctx, "bytes://active-heavy", crate::image_cache::BUDGET);
             crate::image_cache::sweep(&ctx);
@@ -2935,6 +3450,96 @@ mod tests {
             !crate::image_cache::is_resident(&ctx, &small_uri),
             "prefetched neighbor must be evictable on later frames instead of pinned"
         );
+    }
+
+    #[test]
+    fn neighbor_prefetch_downloads_undownloaded_photos_when_auto_download_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = App::headless(
+            crate::paths::AppDirs::under(dir.path()),
+            crate::settings::Settings {
+                auto_download: true,
+                ..Default::default()
+            },
+        );
+        let active = dir.path().join("active.png");
+        image::RgbImage::from_pixel(32, 24, image::Rgb([40, 50, 60]))
+            .save(&active)
+            .unwrap();
+        let item = |id: &str, video: bool, path: Option<std::path::PathBuf>| MediaItem {
+            id: id.into(),
+            card: None,
+            timestamp: 0,
+            video,
+            hd: false,
+            path,
+            thumbnail: None,
+            sender: String::new(),
+            sender_name: None,
+        };
+        let album = vec![
+            item("m-prev", false, None),
+            item("m-active", false, Some(active.clone())),
+            item("m-next", false, None),
+        ];
+        let ctx = egui::Context::default();
+        crate::bounded_image::install(&ctx);
+        let mut preview = PreviewState::new(Some(active), "chat".into(), "m-active".into());
+        let mut actions = Vec::new();
+        prefetch_neighbors(
+            &app,
+            &ctx,
+            &mut preview,
+            "chat",
+            &album,
+            Some(1),
+            &mut actions,
+        );
+        let downloaded: Vec<&str> = actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::Download {
+                    manual: false,
+                    message,
+                    ..
+                } => Some(message.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(downloaded, vec!["m-next", "m-prev"]);
+
+        // Disabled auto_download emits no neighbor network downloads.
+        app.settings.auto_download = false;
+        preview.clear_prefetch();
+        actions.clear();
+        prefetch_neighbors(
+            &app,
+            &ctx,
+            &mut preview,
+            "chat",
+            &album,
+            Some(1),
+            &mut actions,
+        );
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn retina_logical_pixels_maps_100_percent_to_physical_pixels() {
+        // A 600x400 physical photo on a 2x Retina display is 300x200 logical pts:
+        // fitting into an 800x600 canvas must never upscale it to 600x400 pts (1200x800 px).
+        let logical = logical_pixels(vec2(600.0, 400.0), 2.0);
+        assert_eq!(logical, vec2(300.0, 200.0));
+        assert_eq!(
+            display_size(logical, vec2(800.0, 600.0), true, 1.0),
+            vec2(300.0, 200.0)
+        );
+        assert_eq!(
+            display_size(logical, vec2(800.0, 600.0), false, 1.0),
+            vec2(300.0, 200.0)
+        );
+        // At 1x scale, logical pixels equal physical pixels.
+        assert_eq!(logical_pixels(vec2(600.0, 400.0), 1.0), vec2(600.0, 400.0));
     }
 
     #[test]

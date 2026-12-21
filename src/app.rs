@@ -4808,6 +4808,25 @@ impl App {
                         self.ensure_loaded(&open);
                     }
                 }
+                // Pre-warm the top recent chats in the background so switching
+                // between active chats renders on frame 0 without a flash.
+                // Never changes `open_chat`, sends no read receipts, and skips
+                // locked chats.
+                if live {
+                    const PREWARM_RECENT_CHATS: usize = 10;
+                    let to_prewarm: Vec<String> = self
+                        .chats
+                        .iter()
+                        .filter(|chat| {
+                            !chat.locked && !chat.archived && !self.is_community_parent(chat)
+                        })
+                        .take(PREWARM_RECENT_CHATS)
+                        .map(|chat| chat.id.clone())
+                        .collect();
+                    for id in to_prewarm {
+                        self.ensure_loaded(&id);
+                    }
+                }
             }
             Event::ChatMedia { chat, items, .. } => {
                 // An album for a chat the viewer has already left, or from an
@@ -7057,6 +7076,18 @@ impl App {
                     self.voice_wanted = None;
                 }
             }
+        }
+    }
+
+    /// Speculatively loads `chat` from the archive without opening it or
+    /// sending read receipts. Used on pointer-down in the chat list so the
+    /// conversation is ready by the time the click releases.
+    pub(crate) fn prewarm_chat(&mut self, chat: &str) {
+        if self
+            .chat(chat)
+            .is_some_and(|row| !row.locked && !self.is_community_parent(row))
+        {
+            self.ensure_loaded(chat);
         }
     }
 
@@ -11323,11 +11354,31 @@ impl App {
                 self.login_item.set(enabled, move || waker.wake());
             }
             Action::ZoomBy(delta) => {
+                if self
+                    .image_preview
+                    .as_ref()
+                    .is_some_and(|preview| !preview.shows_video(&self.viewer_media))
+                {
+                    if delta > 0.0 {
+                        self.apply(Action::ZoomImageIn, ctx);
+                    } else if delta < 0.0 {
+                        self.apply(Action::ZoomImageOut, ctx);
+                    }
+                    return;
+                }
                 self.settings.zoom = (self.settings.zoom + delta).clamp(0.6, 2.0);
                 self.zoom_applied = false;
                 self.mark_settings_dirty();
             }
             Action::ResetZoom => {
+                if self
+                    .image_preview
+                    .as_ref()
+                    .is_some_and(|preview| !preview.shows_video(&self.viewer_media))
+                {
+                    self.apply(Action::FitImage, ctx);
+                    return;
+                }
                 self.settings.zoom = 1.0;
                 self.zoom_applied = false;
                 self.mark_settings_dirty();
@@ -12490,6 +12541,22 @@ impl App {
             self.viewer_media_chat = None;
         } else {
             self.viewer_media_chat = Some(preview.chat().to_owned());
+            // Pre-seed the album from `info_media` when already loaded for this
+            // chat so opening a tile from Info -> Media shows the bottom strip
+            // on frame 0 with zero delay; `LoadChatMedia` still refreshes it
+            // with the full archive window.
+            if let Some(info_media) = self
+                .info_media
+                .as_ref()
+                .filter(|media| media.chat == preview.chat())
+            {
+                self.viewer_media = info_media
+                    .media
+                    .iter()
+                    .rev()
+                    .flat_map(crate::model::MediaItem::of_message)
+                    .collect();
+            }
             self.backend.send(Command::LoadChatMedia {
                 chat: preview.chat().to_owned(),
                 around: Some(preview.message().to_owned()),

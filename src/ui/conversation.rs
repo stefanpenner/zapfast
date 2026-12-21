@@ -3105,8 +3105,14 @@ fn estimated_height(message: &Message, width: f32, new_day: bool, notices: usize
             text_rows(text) * 19.0 + if preview.is_some() { 60.0 } else { 0.0 }
         }
         Content::Interactive { text, .. } => text_rows(text) * 19.0 + 60.0,
-        Content::Image { caption, .. } | Content::Video { caption, .. } => {
-            200.0 + caption_rows(caption)
+        Content::Image { media, caption, .. } | Content::Video { media, caption, .. } => {
+            let media_height = match (media.width, media.height) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => {
+                    frame_size(media, None, bubble.min(PICTURE_WIDTH), PICTURE_HEIGHT).y
+                }
+                _ => 200.0,
+            };
+            media_height + caption_rows(caption)
         }
         Content::Document {
             file_name, caption, ..
@@ -3903,6 +3909,36 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                             }
                             previous = Some(message);
                             continue;
+                        }
+                        // Trigger auto-download 1 viewport ahead/behind the
+                        // visible rect so scrolling up through photos does not
+                        // greet the reader with spinners.
+                        if view.auto_download && ui.is_visible() {
+                            let lookahead = viewport.height();
+                            let in_lookahead = before + height >= viewport.top() - lookahead
+                                && before <= viewport.bottom() + lookahead;
+                            let on_screen =
+                                before + height >= viewport.top() && before <= viewport.bottom();
+                            if in_lookahead && !on_screen {
+                                let candidates: &[Message] = match album {
+                                    Some(members) => members,
+                                    None => std::slice::from_ref(message),
+                                };
+                                for item in candidates {
+                                    if let Content::Image { media, .. } = &item.content
+                                        && media.path.is_none()
+                                        && matches!(media.state, MediaState::Idle)
+                                        && auto_download_allowed(media, false, view.auto_download)
+                                    {
+                                        actions.push(Action::Download {
+                                            manual: false,
+                                            card: None,
+                                            chat: chat.id.clone(),
+                                            message: item.id.clone(),
+                                        });
+                                    }
+                                }
+                            }
                         }
                         // A row laid out again after a skip still has the
                         // rect it last had on screen, where other rows are
@@ -6125,17 +6161,13 @@ fn same_run(message: &Message, next: &Message) -> bool {
 }
 
 /// Room around a bubble's contents: none around a picture that stands
-/// without one, Messages' insets in its style, WhatsApp's otherwise.
-fn bubble_margin(palette: &Palette, message: &Message, over_picture: bool) -> Margin {
+/// without one, tight uniform 4px framing around photo/video/album bubbles in
+/// WhatsApp style, Messages' insets in its style, WhatsApp text insets otherwise.
+fn bubble_margin(palette: &Palette, message: &Message, media_frame: bool) -> Margin {
     if bare_picture(palette, message) {
         Margin::ZERO
-    } else if over_picture && palette.bubbles != theme::BubbleStyle::Messages {
-        Margin {
-            left: 10,
-            right: 10,
-            top: 6,
-            bottom: 6,
-        }
+    } else if media_frame && palette.bubbles != theme::BubbleStyle::Messages {
+        Margin::same(4)
     } else {
         text_margin(palette)
     }
@@ -6216,8 +6248,14 @@ fn bubble_frame(
     // A picture without a caption carries its time over its corner, so
     // the bubble closes under it as evenly as it opens above it.
     let over_picture = album.is_none() && time_over_picture(message);
+    let media_frame = over_picture
+        || album.is_some()
+        || matches!(
+            message.content,
+            Content::Image { .. } | Content::Video { note: false, .. }
+        );
     let mut tiles: Vec<(Rect, String)> = Vec::new();
-    let mut margin = bubble_margin(&palette, message, over_picture);
+    let mut margin = bubble_margin(&palette, message, media_frame);
     // A box at the very top (a quote, a link's card, a file) sits as far
     // from the bubble's top as from its side, so the two read as one even
     // frame; the bubble's text margin above a line of words would crowd it.
@@ -6395,7 +6433,12 @@ fn bubble_frame(
         return bubble;
     }
     theme::reveal_focus(&bubble);
-    theme::focus_outline(ui, bubble.id, inner.response.rect, 10.0);
+    theme::focus_outline(
+        ui,
+        bubble.id,
+        inner.response.rect,
+        f32::from(widgets::BUBBLE_RADIUS),
+    );
     if ui.ctx().data(|data| {
         data.get_temp::<bool>(theme::keyboard_focus_id())
             .unwrap_or(false)
@@ -6637,7 +6680,7 @@ fn bubble_frame(
         popup.at_pointer_fixed()
     };
     let menu = popup.show(|ui| {
-        context_menu(ui, view, menu_target, MenuOrigin::Chat, actions);
+        context_menu(ui, view, menu_target, album, MenuOrigin::Chat, actions);
     });
     if let Some(menu) = &menu {
         ui.ctx()
@@ -7381,13 +7424,27 @@ fn bare_picture(palette: &Palette, message: &Message) -> bool {
         && !message.forwarded
 }
 
-/// How round a picture's corners are: a bubble's, when it has none.
+/// How round a picture's corners are: a bubble's, when it has none, or
+/// concentric 9px inside the 12px bubble frame.
 fn picture_radius(palette: &Palette, message: &Message) -> f32 {
     if bare_picture(palette, message) {
         f32::from(widgets::MESSAGES_BUBBLE_RADIUS)
     } else {
-        6.0
+        9.0
     }
+}
+
+/// Subtle hairline inner border around photo tiles so edges never melt into
+/// dark or light bubble backgrounds.
+fn photo_border(palette: &Palette) -> Stroke {
+    Stroke::new(
+        1.0,
+        if palette.dark {
+            Color32::from_white_alpha(18)
+        } else {
+            Color32::from_black_alpha(14)
+        },
+    )
 }
 
 /// Space between a picture's edges and the time drawn over it: the scrim
@@ -8177,7 +8234,7 @@ pub(crate) fn list_menu(
         pins: app.pins.get(&message.chat),
         pin_notices: &[],
     };
-    context_menu(ui, &view, message, MenuOrigin::List, actions);
+    context_menu(ui, &view, message, None, MenuOrigin::List, actions);
 }
 
 /// Quick reactions plus our current reaction when needed.
@@ -8303,6 +8360,7 @@ fn context_menu(
     ui: &mut egui::Ui,
     view: &View<'_>,
     message: &Message,
+    album: Option<&[Message]>,
     origin: MenuOrigin,
     actions: &mut Vec<Action>,
 ) {
@@ -8697,6 +8755,68 @@ fn context_menu(
                         message: message.id.clone(),
                     });
                 }
+            }
+        }
+    }
+    if let Some(members) = album {
+        let files: Vec<(PathBuf, String)> = members
+            .iter()
+            .filter_map(|member| {
+                let path = member.content.media()?.path.as_ref()?;
+                Some((path.clone(), attachment_name(&member.content, path)))
+            })
+            .collect();
+        if !files.is_empty()
+            && widgets::menu_item(
+                ui,
+                &palette,
+                Some(Icon::Download),
+                &crate::i18n::gettext(view.locale, "Save all…"),
+            )
+        {
+            actions.push(Action::SaveAttachments { files });
+            ui.close();
+        }
+        let missing: Vec<&Message> = members
+            .iter()
+            .filter(|member| {
+                member
+                    .content
+                    .media()
+                    .is_some_and(|media| media.path.is_none())
+            })
+            .collect();
+        if !missing.is_empty() {
+            let downloading = missing.iter().all(|member| {
+                member
+                    .content
+                    .media()
+                    .is_some_and(|media| matches!(media.state, MediaState::Downloading))
+            });
+            if widgets::menu_item_enabled(
+                ui,
+                &palette,
+                Some(Icon::Download),
+                &if downloading {
+                    crate::i18n::gettext(view.locale, "Downloading…")
+                } else {
+                    crate::i18n::gettext(view.locale, "Download all")
+                },
+                !downloading,
+            ) {
+                for member in missing {
+                    if let Some(media) = member.content.media()
+                        && !matches!(media.state, MediaState::Downloading)
+                    {
+                        actions.push(Action::Download {
+                            manual: true,
+                            card: None,
+                            chat: member.chat.clone(),
+                            message: member.id.clone(),
+                        });
+                    }
+                }
+                ui.close();
             }
         }
     }
@@ -10024,8 +10144,13 @@ fn carousel_arrow(
         .on_hover_text(label)
 }
 
-/// Draws WhatsApp's media-album items as one compact grid with one batch
-/// action, and returns where each member's tile was drawn.
+/// Maximum number of tiles rendered in an album bubble's 2×2 grid.
+const MAX_ALBUM_TILES: usize = 4;
+
+/// Draws WhatsApp's media-album items as a clean 2×2 grid (4 tiles max, with a
+/// translucent `+N` overlay on the 4th tile when an album has >4 items), and
+/// returns where each drawn member's tile was placed. Batch actions (`Save all…`
+/// and `Download all`) live in the album's context menu.
 fn album_content(
     ui: &mut egui::Ui,
     view: &View<'_>,
@@ -10036,8 +10161,10 @@ fn album_content(
     let gap = 3.0;
     let columns = 2;
     let tile = ((width - gap * (columns - 1) as f32) / columns as f32).max(80.0);
-    let mut tiles = Vec::with_capacity(messages.len());
-    for (row, chunk) in messages.chunks(columns).enumerate() {
+    let shown = &messages[..messages.len().min(MAX_ALBUM_TILES)];
+    let overflow = messages.len().saturating_sub(MAX_ALBUM_TILES);
+    let mut tiles = Vec::with_capacity(shown.len());
+    for (row, chunk) in shown.chunks(columns).enumerate() {
         // An own bubble lays out right to left; the grid keeps reading order.
         ui.allocate_ui_with_layout(
             vec2(tile * columns as f32 + gap, tile),
@@ -10045,9 +10172,19 @@ fn album_content(
             |ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for (column, message) in chunk.iter().enumerate() {
-                    if let Some(rect) =
-                        album_tile(ui, view, message, vec2(tile, tile), row, column, actions)
-                    {
+                    let tile_index = row * columns + column;
+                    let more =
+                        (overflow > 0 && tile_index == MAX_ALBUM_TILES - 1).then_some(overflow);
+                    if let Some(rect) = album_tile(
+                        ui,
+                        view,
+                        message,
+                        vec2(tile, tile),
+                        row,
+                        column,
+                        more,
+                        actions,
+                    ) {
                         tiles.push((rect, message.id.clone()));
                     }
                 }
@@ -10078,72 +10215,12 @@ fn album_content(
                 .push(transcript_row(view, message, String::new(), Vec::new()));
         }
     }
-
-    let missing: Vec<&Message> = messages
-        .iter()
-        .filter(|message| {
-            message
-                .content
-                .media()
-                .is_some_and(|media| media.path.is_none())
-        })
-        .collect();
-    let files: Vec<(PathBuf, String)> = messages
-        .iter()
-        .filter_map(|message| {
-            let path = message.content.media()?.path.as_ref()?;
-            Some((path.clone(), attachment_name(&message.content, path)))
-        })
-        .collect();
-    if !files.is_empty()
-        && theme::pill_button(
-            ui,
-            &view.palette,
-            &crate::i18n::gettext(view.locale, "Save all…"),
-            true,
-        )
-        .clicked()
-    {
-        actions.push(Action::SaveAttachments { files });
-    }
-    if !missing.is_empty() {
-        let downloading = missing.iter().all(|message| {
-            message
-                .content
-                .media()
-                .is_some_and(|media| matches!(media.state, MediaState::Downloading))
-        });
-        if theme::pill_button(
-            ui,
-            &view.palette,
-            &if downloading {
-                crate::i18n::gettext(view.locale, "Downloading…")
-            } else {
-                crate::i18n::gettext(view.locale, "Download all")
-            },
-            !downloading,
-        )
-        .clicked()
-        {
-            for message in missing {
-                if let Some(media) = message.content.media()
-                    && !matches!(media.state, MediaState::Downloading)
-                {
-                    actions.push(Action::Download {
-                        manual: true,
-                        card: None,
-                        chat: message.chat.clone(),
-                        message: message.id.clone(),
-                    });
-                }
-            }
-        }
-    }
     tiles
 }
 
 /// Draws one album member with its own download, selection and activation
 /// targets, and returns its rect.
+#[allow(clippy::too_many_arguments)]
 fn album_tile(
     ui: &mut egui::Ui,
     view: &View<'_>,
@@ -10151,9 +10228,11 @@ fn album_tile(
     size: Vec2,
     row: usize,
     column: usize,
+    overflow: Option<usize>,
     actions: &mut Vec<Action>,
 ) -> Option<Rect> {
     let media = message.content.media()?;
+    let tile_radius = 9.0;
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let kind = if matches!(message.content, Content::Image { .. }) {
         crate::i18n::gettext(view.locale, "Photo")
@@ -10175,38 +10254,21 @@ fn album_tile(
     });
     theme::reveal_focus(&response);
     if ui.is_rect_visible(rect) {
-        ui.painter().rect_filled(rect, 5.0, view.palette.surface);
-        let uri = media
+        ui.painter()
+            .rect_filled(rect, tile_radius, view.palette.surface);
+        let mut painted_full = false;
+        if let Some(path) = media
             .path
             .as_ref()
             .filter(|_| matches!(message.content, Content::Image { .. }))
-            .map(|path| {
-                let uri = crate::bounded_image::scaled_uri(path, size, ui.ctx().pixels_per_point());
-                crate::image_cache::touch(ui.ctx(), &uri);
-                uri
-            })
-            .or_else(|| {
-                message.thumbnail.as_deref().map(|bytes| {
-                    thumbnail_uri(
-                        ui.ctx(),
-                        &message.chat,
-                        &format!("{}-album-{row}-{column}", message.id),
-                        bytes,
-                    )
-                })
-            });
-        if let Some(uri) = uri {
+        {
+            let uri = crate::bounded_image::scaled_uri(path, size, ui.ctx().pixels_per_point());
+            crate::image_cache::touch(ui.ctx(), &uri);
             let image = egui::Image::new(uri);
-            let dimensions = match image.load_for_size(ui.ctx(), size) {
-                Ok(egui::load::TexturePoll::Ready { texture }) => Some(texture.size),
-                Ok(egui::load::TexturePoll::Pending { .. }) => Some(vec2(
-                    media.width.unwrap_or(1) as f32,
-                    media.height.unwrap_or(1) as f32,
-                )),
-                Err(_) => None,
-            };
-            if let Some(dimensions) = dimensions {
-                let ratio = dimensions.x / dimensions.y.max(1.0);
+            if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                image.load_for_size(ui.ctx(), size)
+            {
+                let ratio = texture.size.x / texture.size.y.max(1.0);
                 let target = size.x / size.y.max(1.0);
                 let uv = if ratio > target {
                     vec2(target / ratio, 1.0)
@@ -10216,14 +10278,32 @@ fn album_tile(
                 image
                     .uv(Rect::from_center_size(pos2(0.5, 0.5), uv))
                     .fit_to_exact_size(size)
-                    .corner_radius(5.0)
+                    .corner_radius(tile_radius)
                     .paint_at(ui, rect);
+                painted_full = true;
             }
         }
-        if matches!(message.content, Content::Video { .. }) {
+        // Fall back to the cover-cropped inline thumbnail whenever the full
+        // photo is undownloaded or still decoding so tiles never flash grey.
+        if !painted_full && let Some(bytes) = message.thumbnail.as_deref() {
+            let uri = thumbnail_uri(
+                ui.ctx(),
+                &message.chat,
+                &format!("{}-album-{row}-{column}", message.id),
+                bytes,
+            );
+            paint_cover(ui, uri, rect, tile_radius);
+        }
+        ui.painter().rect_stroke(
+            rect,
+            tile_radius,
+            photo_border(&view.palette),
+            egui::StrokeKind::Inside,
+        );
+        if matches!(message.content, Content::Video { .. }) && overflow.is_none() {
             theme::paint_icon(ui, Icon::Play, rect, 30.0, Color32::WHITE);
         }
-        if media.path.is_none() {
+        if media.path.is_none() && overflow.is_none() {
             let disc = Rect::from_center_size(rect.center(), Vec2::splat(42.0));
             ui.painter()
                 .circle_filled(disc.center(), 21.0, Color32::from_black_alpha(130));
@@ -10243,6 +10323,17 @@ fn album_tile(
                 }
             }
         }
+        if let Some(more) = overflow {
+            ui.painter()
+                .rect_filled(rect, tile_radius, Color32::from_black_alpha(135));
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                format!("+{more}"),
+                theme::semibold(22.0),
+                Color32::WHITE,
+            );
+        }
         if not_sent(message) {
             let starred = view.starred.is_some_and(|ids| ids.contains(&message.id));
             let pinned = view.pins.is_some_and(|ids| ids.contains(&message.id));
@@ -10260,7 +10351,7 @@ fn album_tile(
     if matches!(message.content, Content::Image { .. }) && media.hd && media.path.is_some() {
         hd_badge_over_picture(ui, view, message, rect, not_sent(message));
     }
-    theme::focus_outline(ui, response.id, rect, 5.0);
+    theme::focus_outline(ui, response.id, rect, tile_radius);
     // Each member keeps its own failure: the others stay usable, and a click
     // on this one retries it.
     let response = if let MediaState::Failed(error) = &media.state {
@@ -11239,17 +11330,19 @@ fn location_card(
 /// it and cut to the middle, never stretched to another shape. A video's
 /// poster can have another shape than the video it stands for (#1191).
 /// Until the picture has loaded and its shape is known, nothing is painted.
-fn paint_cover(ui: &egui::Ui, uri: String, rect: Rect, radius: f32) {
+/// Returns `true` when the texture was ready and painted.
+fn paint_cover(ui: &egui::Ui, uri: String, rect: Rect, radius: f32) -> bool {
     let image = egui::Image::new(uri);
     let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), rect.size())
     else {
-        return;
+        return false;
     };
     image
         .uv(wallpaper::cover_uv(texture.size, rect.size()))
         .fit_to_exact_size(rect.size())
         .corner_radius(radius)
         .paint_at(ui, rect);
+    true
 }
 
 /// Where a tile's notice is laid out: centred, wrapped to the tile less a
@@ -11474,6 +11567,14 @@ fn picture(
                         .sense(Sense::click()),
                 );
                 let rect = response.rect;
+                if sticker.is_none() && ui.is_rect_visible(rect) {
+                    ui.painter().rect_stroke(
+                        rect,
+                        radius,
+                        photo_border(&palette),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 if response
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
@@ -11498,6 +11599,8 @@ fn picture(
             }
             Ok(egui::load::TexturePoll::Pending { .. }) => {
                 // A picture released while away loads again at its old size.
+                // Paint its archived thumbnail inside the frame while decoding
+                // so scrolling back never flashes a grey box + spinner.
                 let size = match drawn {
                     Some(pixels) => fit(pixels),
                     None if sticker.is_some() => Vec2::splat(STICKER_SIDE),
@@ -11506,7 +11609,22 @@ fn picture(
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                 if ui.is_rect_visible(rect) {
                     ui.painter().rect_filled(rect, radius, palette.surface);
-                    theme::paint_spinner(ui, rect, 22.0, palette.accent);
+                    let painted_thumb = sticker.is_none()
+                        && message.thumbnail.as_deref().is_some_and(|bytes| {
+                            let uri = thumbnail_uri(ui.ctx(), &message.chat, &message.id, bytes);
+                            paint_cover(ui, uri, rect, radius)
+                        });
+                    if sticker.is_none() {
+                        ui.painter().rect_stroke(
+                            rect,
+                            radius,
+                            photo_border(&palette),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    if !painted_thumb {
+                        theme::paint_spinner(ui, rect, 22.0, palette.accent);
+                    }
                 }
                 rect
             }
@@ -11572,6 +11690,14 @@ fn picture(
             None => {
                 ui.painter().rect_filled(rect, radius, palette.surface);
             }
+        }
+        if sticker.is_none() {
+            ui.painter().rect_stroke(
+                rect,
+                radius,
+                photo_border(&palette),
+                egui::StrokeKind::Inside,
+            );
         }
         let disc = Rect::from_center_size(rect.center(), Vec2::splat(44.0));
         match &media.state {
@@ -16058,9 +16184,10 @@ mod reaction_tests {
             f32::from(widgets::MESSAGES_BUBBLE_RADIUS)
         );
         assert!(bare_picture(&Palette::messages_light(), &photo(None)));
-        // WhatsApp's bubbles keep their frame around every picture.
+        // WhatsApp's bubbles keep their frame around every picture, with
+        // concentric 9px corners inside the 12px bubble.
         assert!(!bare_picture(&Palette::dark(), &photo(None)));
-        assert_eq!(picture_radius(&Palette::dark(), &photo(None)), 6.0);
+        assert_eq!(picture_radius(&Palette::dark(), &photo(None)), 9.0);
         // A caption, a quote or the forwarded label keep the bubble.
         assert!(!bare_picture(&messages, &photo(Some("Look"))));
         let mut forwarded = photo(None);

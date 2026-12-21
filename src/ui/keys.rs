@@ -802,13 +802,34 @@ fn take_space_or_enter(input: &mut egui::InputState) -> bool {
 }
 
 /// Handles keys while the image preview is open. No chat shortcut runs, and
-/// typing and clipboard input are swallowed; Left/Right browse photos, while
-/// Tab, Enter, Space and Up/Down stay for the preview's own controls.
+/// typing and clipboard input are swallowed; Left/Right browse photos, Space
+/// toggles Fit/1:1 on photos (while leaving focused modal buttons and video
+/// playback alone), and Tab, Enter, Up/Down stay for the preview's own controls.
 fn preview_keys(app: &mut App, ctx: &egui::Context) {
+    let clip = app
+        .image_preview
+        .as_ref()
+        .is_some_and(|preview| preview.shows_video(&app.viewer_media));
+    let on_button = on_overlay_button(ctx, super::image_preview::modal_id());
     let mut actions = Vec::new();
     ctx.input_mut(|input| {
         if input.consume_key(Modifiers::NONE, Key::Escape) {
             actions.push(Action::CloseImagePreview);
+        }
+        if !clip
+            && !on_button
+            && let Some(preview) = &app.image_preview
+            && input.consume_key(Modifiers::NONE, Key::Space)
+        {
+            if preview.is_fit() {
+                if preview.scale() >= 0.99 {
+                    actions.push(Action::ZoomImageBy(2.0));
+                } else {
+                    actions.push(Action::ImageActualSize);
+                }
+            } else {
+                actions.push(Action::FitImage);
+            }
         }
         let copy_shortcut = input.consume_key(Modifiers::COMMAND, Key::C)
             || input.consume_key(Modifiers::CTRL, Key::C);
@@ -818,7 +839,7 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
         if copy_shortcut
             && let Some(preview) = &app.image_preview
             && let Some(path) = preview.path()
-            && !preview.shows_video(&app.viewer_media)
+            && !clip
         {
             actions.push(Action::CopyImage(path.to_owned()));
         }
@@ -835,10 +856,6 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
             }
         }
         // A clip has no zoom, as its header has no zoom controls.
-        let clip = app
-            .image_preview
-            .as_ref()
-            .is_some_and(|preview| preview.shows_video(&app.viewer_media));
         if clip {
             event_actions.retain(|action| {
                 !matches!(
