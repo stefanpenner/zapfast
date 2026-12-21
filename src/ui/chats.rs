@@ -2024,6 +2024,9 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
     if let Some((area, prefix, full)) = full_preview {
         full_preview_tooltip(app, ui, &chat.id, area, &prefix, &full);
     }
+    if response.is_pointer_button_down_on() && ui.input(|input| input.pointer.primary_down()) {
+        app.prewarm_chat(&chat.id);
+    }
     if response.clicked() {
         app.actions.push(Action::OpenChat(chat.id.clone()));
     }
@@ -2084,10 +2087,15 @@ fn paint_row_head(
     rect: Rect,
     head: &RowHead<'_>,
 ) -> RowLine {
+    let hover_t = ui.ctx().animate_bool_with_time(
+        egui::Id::unique(("chat-row-hover", head.id)),
+        head.hovered && !head.selected,
+        0.10,
+    );
     if head.selected {
         widgets::row_highlight(ui, palette, rect, palette.surface_active);
-    } else if head.hovered {
-        widgets::row_highlight(ui, palette, rect, palette.surface_hover);
+    } else if hover_t > 0.005 {
+        widgets::row_highlight_opacity(ui, palette, rect, palette.surface_hover, hover_t);
     }
     let avatar_rect = row_avatar(rect);
     widgets::paint_avatar(ui, palette, avatar_rect, head.title, head.id, head.picture);
@@ -2558,6 +2566,9 @@ fn compact_row(app: &mut App, ui: &mut egui::Ui, chat: &Chat, reveal: bool) -> e
     let response = response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(title);
+    if response.is_pointer_button_down_on() && ui.input(|input| input.pointer.primary_down()) {
+        app.prewarm_chat(&chat.id);
+    }
     if response.clicked() {
         app.actions.push(Action::OpenChat(chat.id.clone()));
     }

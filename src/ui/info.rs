@@ -1782,11 +1782,40 @@ fn media_cell(
                 .rect_filled(rect, 6.0, Color32::from_white_alpha(24));
         }
     }
-    if response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
-    {
-        go_to(app, message, overlay);
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let show_in_chat = crate::i18n::gettext(app.locale, "Show in the chat");
+    fastframe_ui::Menu::new()
+        .min_width(160.0)
+        .show_context(&response, |ui| {
+            if super::menu::item(ui, Some(Icon::MessageCircle), &show_in_chat) {
+                go_to(app, message, overlay);
+            }
+        });
+    if response.clicked() {
+        if let Some(path) = message
+            .content
+            .media()
+            .and_then(|media| media.path.as_ref())
+        {
+            if video
+                && crate::image_preview::can_view(path)
+                && app.open_chat.as_deref() == Some(message.chat.as_str())
+            {
+                app.actions.push(Action::ExpandVideo {
+                    message: message.id.clone(),
+                    path: path.clone(),
+                });
+            } else {
+                app.actions.push(Action::PreviewImage {
+                    path: path.clone(),
+                    chat: message.chat.clone(),
+                    message: message.id.clone(),
+                    card: None,
+                });
+            }
+        } else {
+            go_to(app, message, overlay);
+        }
     }
 }
 
@@ -1802,37 +1831,9 @@ fn go_to(app: &mut App, message: &Message, overlay: bool) {
     }
 }
 
-/// Paints the message's preview cropped to fill `rect`, and reports whether
-/// there was one. The archived JPEG preview needs no download; a downloaded
-/// picture without one goes through egui's file loader, as in the bubble. A
-/// video without one keeps its placeholder: its file is not a picture.
-fn thumbnail(
-    ui: &egui::Ui,
-    palette: &theme::Palette,
-    rect: Rect,
-    message: &Message,
-    uri: Option<&str>,
-) -> bool {
-    let image = match (&message.thumbnail, uri, &message.content) {
-        (Some(bytes), Some(uri), _) => {
-            crate::image_cache::include(ui.ctx(), uri, bytes);
-            egui::Image::new(uri.to_owned())
-        }
-        (_, _, Content::Image { media, .. }) if media.path.is_some() => {
-            let path = media.path.as_deref().expect("checked");
-            widgets::file_image(ui, path)
-        }
-        _ => return false,
-    };
-    // The texture's shape is known once it is decoded; until then the cell
-    // is a plain surface rather than a stretched placeholder.
-    let Ok(egui::load::TexturePoll::Ready { texture }) = image.load_for_size(ui.ctx(), rect.size())
-    else {
-        ui.painter().rect_filled(rect, 6.0, palette.surface);
-        return true;
-    };
-    // Cover the square: the longer side is cropped at both ends.
-    let (width, height) = (texture.size.x.max(1.0), texture.size.y.max(1.0));
+/// Paints `image` center-cropped (`aspect-fill`) into a rounded square `rect`.
+fn paint_cropped(ui: &egui::Ui, image: egui::Image<'_>, size: Vec2, rect: Rect) {
+    let (width, height) = (size.x.max(1.0), size.y.max(1.0));
     let uv = if width > height {
         let cut = (1.0 - height / width) / 2.0;
         Rect::from_min_max(pos2(cut, 0.0), pos2(1.0 - cut, 1.0))
@@ -1841,7 +1842,55 @@ fn thumbnail(
         Rect::from_min_max(pos2(0.0, cut), pos2(1.0, 1.0 - cut))
     };
     image.uv(uv).corner_radius(6.0).paint_at(ui, rect);
-    true
+}
+
+/// Paints the message's preview cropped to fill `rect`, and reports whether
+/// there was one. Prefers a crisp scaled decode of the downloaded photo when
+/// available, using the archived JPEG thumbnail as an instant placeholder while
+/// decoding so tiles never flash grey or look blurry.
+fn thumbnail(
+    ui: &egui::Ui,
+    palette: &theme::Palette,
+    rect: Rect,
+    message: &Message,
+    uri: Option<&str>,
+) -> bool {
+    let mut pending_photo = false;
+    if let Content::Image { media, .. } = &message.content
+        && let Some(path) = media.path.as_deref()
+    {
+        let scaled =
+            crate::bounded_image::scaled_uri(path, rect.size(), ui.ctx().pixels_per_point());
+        crate::image_cache::touch(ui.ctx(), &scaled);
+        let image = egui::Image::new(scaled);
+        match image.load_for_size(ui.ctx(), rect.size()) {
+            Ok(egui::load::TexturePoll::Ready { texture }) => {
+                paint_cropped(ui, image, texture.size, rect);
+                return true;
+            }
+            Ok(egui::load::TexturePoll::Pending { .. }) => {
+                pending_photo = true;
+            }
+            Err(_) => {}
+        }
+    }
+    if let (Some(bytes), Some(uri)) = (&message.thumbnail, uri) {
+        crate::image_cache::include(ui.ctx(), uri, bytes);
+        let image = egui::Image::new(uri.to_owned());
+        if let Ok(egui::load::TexturePoll::Ready { texture }) =
+            image.load_for_size(ui.ctx(), rect.size())
+        {
+            paint_cropped(ui, image, texture.size, rect);
+            return true;
+        }
+        ui.painter().rect_filled(rect, 6.0, palette.surface);
+        return true;
+    }
+    if pending_photo {
+        ui.painter().rect_filled(rect, 6.0, palette.surface);
+        return true;
+    }
+    false
 }
 
 /// The chat's documents, newest first: a file icon, the name, and its

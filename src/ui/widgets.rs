@@ -410,6 +410,16 @@ pub fn paint_avatar(
         match image.load_for_size(ui.ctx(), Vec2::splat(size)) {
             Ok(egui::load::TexturePoll::Ready { .. }) => {
                 image.paint_at(ui, rect);
+                let ring = if palette.dark {
+                    Color32::from_white_alpha(24)
+                } else {
+                    Color32::from_black_alpha(18)
+                };
+                ui.painter().circle_stroke(
+                    rect.center(),
+                    (size - 0.5).max(0.0) / 2.0,
+                    Stroke::new(0.5, ring),
+                );
                 painted = true;
             }
             Ok(egui::load::TexturePoll::Pending { .. }) => {}
@@ -1320,6 +1330,35 @@ pub fn row_highlight(ui: &Ui, palette: &Palette, rect: Rect, color: Color32) {
     highlight_card(ui, palette, rect.shrink2(vec2(8.0, 2.0)), color);
 }
 
+/// Same as [`row_highlight`], scaled by `opacity` (0..=1) for smooth hover transitions.
+pub fn row_highlight_opacity(ui: &Ui, palette: &Palette, rect: Rect, color: Color32, opacity: f32) {
+    let opacity = opacity.clamp(0.0, 1.0);
+    if opacity >= 0.999 {
+        row_highlight(ui, palette, rect, color);
+        return;
+    }
+    if opacity <= 0.005 {
+        return;
+    }
+    let card = rect.shrink2(vec2(8.0, 2.0));
+    let radius = CornerRadius::same(theme::RADIUS + 2);
+    if palette.vibrant() {
+        let strength = if color == palette.surface_active {
+            theme::TINT_SELECTED
+        } else {
+            theme::TINT_HOVER
+        };
+        ui.painter()
+            .rect_filled(card, radius, palette.tint(strength * opacity));
+        return;
+    }
+    let mut shadow = palette.bubble_shadow();
+    shadow.color = shadow.color.gamma_multiply(0.6 * opacity);
+    let fill = color.gamma_multiply(opacity);
+    let edge = palette.raised_edge(color).gamma_multiply(opacity);
+    paint::raised_rect(ui.painter(), card, radius, fill, shadow, edge);
+}
+
 /// The card `row_highlight` paints, over `card` itself: the rail's lit and
 /// hovered plates look as the selected and hovered chat rows do.
 pub fn highlight_card(ui: &Ui, palette: &Palette, card: Rect, color: Color32) {
@@ -1540,7 +1579,7 @@ fn shadow_mesh(palette: &Palette, rect: Rect, dark: [bool; 4]) -> egui::Shape {
 pub use fastframe_ui::paint::Side;
 
 /// Corner radius of a message bubble.
-pub const BUBBLE_RADIUS: u8 = 10;
+pub const BUBBLE_RADIUS: u8 = 12;
 /// How far a bubble's tail reaches out from its side, and down from its top.
 pub const TAIL_WIDTH: f32 = 8.0;
 const TAIL_HEIGHT: f32 = 11.0;
@@ -2528,8 +2567,8 @@ mod tests {
         assert_eq!(fingerprint, WHATSAPP_BUBBLES);
     }
 
-    /// The fingerprint [`whatsapp_bubbles_are_unchanged`] recorded.
-    const WHATSAPP_BUBBLES: u64 = 0x179b_3424_7615_2b9a;
+    /// The fingerprint [`whatsapp_bubbles_are_unchanged`] recorded (with `BUBBLE_RADIUS = 12`).
+    const WHATSAPP_BUBBLES: u64 = 0xce09_5d41_c7ec_c4a6;
 
     /// Every shape-checking test below draws into this view.
     const SCREEN: egui::Rangef = egui::Rangef {

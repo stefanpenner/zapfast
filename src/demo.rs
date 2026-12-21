@@ -15768,8 +15768,9 @@ mod tests {
         }
     }
 
-    /// Download all is asked for, so it fetches every missing member whatever
-    /// its size, and leaves active or saved members alone.
+    /// Download all is asked for from the album's context menu, so it fetches
+    /// every missing member whatever its size, and leaves active or saved
+    /// members alone.
     #[test]
     fn album_download_all_fetches_oversized_members_and_skips_active_or_saved_ones() {
         use crate::model::MediaState;
@@ -15786,8 +15787,31 @@ mod tests {
         ctx.enable_accesskit();
         app.attach(&ctx);
         render(&mut app, &ctx);
+        render(&mut app, &ctx);
         app.backend.record_demo_commands();
+        let tile = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(crate::ui::conversation::album_tile_id(
+                    &chat, "album-0",
+                ))
+            })
+            .expect("the first album tile was drawn");
+        let open_menu = |app: &mut App, ctx: &egui::Context| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: tile.center(),
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            frame_with(
+                app,
+                ctx,
+                vec![egui::Event::PointerMoved(tile.center()), press(true)],
+            );
+            frame_with(app, ctx, vec![press(false)]);
+        };
         for first_click in [true, false] {
+            open_menu(&mut app, &ctx);
             let nodes = accessible_nodes(&mut app, &ctx, Vec::new());
             assert!(nodes.iter().any(|(label, _, _)| label == "Save all…"));
             let Some(pos) = nodes
@@ -16099,15 +16123,37 @@ mod tests {
         }
     }
 
-    /// Quotes on later album members remain visible alongside partial-download actions.
+    /// Quotes on later album members remain visible alongside partial-download
+    /// actions in the album's context menu.
     #[test]
     fn partially_downloaded_albums_keep_member_quotes() {
         let mut app = app();
         apply_flags(&mut app, Some("media-album-partial"));
+        let chat = app.open_chat.clone().unwrap();
         let ctx = egui::Context::default();
         ctx.enable_accesskit();
         app.attach(&ctx);
         render(&mut app, &ctx);
+        render(&mut app, &ctx);
+        let tile = ctx
+            .data(|data| {
+                data.get_temp::<egui::Rect>(crate::ui::conversation::album_tile_id(
+                    &chat, "album-0",
+                ))
+            })
+            .expect("the first album tile was drawn");
+        let press = |pressed| egui::Event::PointerButton {
+            pos: tile.center(),
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(tile.center()), press(true)],
+        );
+        frame_with(&mut app, &ctx, vec![press(false)]);
         let nodes = accessible_nodes(&mut app, &ctx, Vec::new());
         assert!(nodes.iter().any(|(label, _, _)| label == "Save all…"));
         assert!(nodes.iter().any(|(label, _, _)| label == "Download all"));
@@ -16117,6 +16163,58 @@ mod tests {
                 .iter()
                 .any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
             if text.galley.text().contains("A reference for the album")))
+        );
+    }
+
+    /// Albums with more than 4 photos render a clean 2×2 grid (4 tiles max)
+    /// with a translucent `+N` overflow count on the 4th tile.
+    #[test]
+    fn albums_with_more_than_four_photos_cap_at_two_by_two_with_overflow_badge() {
+        let mut app = app();
+        media_album_sample(&mut app, true);
+        let chat = app.open_chat.clone().unwrap();
+        let conversation = app.conversations.get_mut(&chat).unwrap();
+        let template = conversation.messages[3].clone();
+        for index in 4..6 {
+            let mut extra = template.clone();
+            extra.id = format!("album-{index}");
+            extra.timestamp += (index - 3) as i64;
+            conversation.messages.push(extra);
+        }
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        render(&mut app, &ctx);
+        let shapes = frame_sized(&mut app, &ctx, 780.0, Vec::new());
+        for index in 0..4 {
+            assert!(
+                ctx.data(|data| {
+                    data.get_temp::<egui::Rect>(crate::ui::conversation::album_tile_id(
+                        &chat,
+                        &format!("album-{index}"),
+                    ))
+                })
+                .is_some(),
+                "tile {index} is drawn"
+            );
+        }
+        for index in 4..6 {
+            assert!(
+                ctx.data(|data| {
+                    data.get_temp::<egui::Rect>(crate::ui::conversation::album_tile_id(
+                        &chat,
+                        &format!("album-{index}"),
+                    ))
+                })
+                .is_none(),
+                "overflow member {index} is not drawn as a separate tile"
+            );
+        }
+        assert!(
+            shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Text(text)
+            if text.galley.text() == "+2")),
+            "4th tile shows +2 overflow indicator"
         );
     }
 
@@ -16933,6 +17031,94 @@ mod tests {
         render(&mut app, &ctx);
         assert!(app.image_preview.as_ref().unwrap().is_fit());
         assert_eq!(ctx.zoom_factor(), interface_zoom);
+    }
+
+    /// Native menu zoom actions (`ZoomBy`/`ResetZoom`) route to the open photo
+    /// viewer instead of rescaling the entire app UI.
+    #[test]
+    fn app_zoom_actions_route_to_open_photo_viewer() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let fitted = open_sample_preview(&mut app, &ctx);
+        let ui_zoom = app.settings.zoom;
+
+        app.actions.push(crate::model::Action::ZoomBy(0.1));
+        render(&mut app, &ctx);
+        assert_eq!(app.settings.zoom, ui_zoom);
+        let zoomed = app.image_preview.as_ref().unwrap().zoom();
+        assert!((zoomed - fitted * 1.25).abs() < 1e-4);
+
+        app.actions.push(crate::model::Action::ZoomBy(-0.1));
+        render(&mut app, &ctx);
+        assert_eq!(app.settings.zoom, ui_zoom);
+        assert!(app.image_preview.as_ref().unwrap().is_fit());
+
+        app.actions.push(crate::model::Action::ImageActualSize);
+        render(&mut app, &ctx);
+        assert!(!app.image_preview.as_ref().unwrap().is_fit());
+
+        app.actions.push(crate::model::Action::ResetZoom);
+        render(&mut app, &ctx);
+        assert_eq!(app.settings.zoom, ui_zoom);
+        assert!(app.image_preview.as_ref().unwrap().is_fit());
+    }
+
+    /// Space in the photo viewer toggles Fit ↔ 1:1 without closing the viewer.
+    #[test]
+    fn space_toggles_fit_and_actual_size_in_photo_viewer() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        open_sample_preview(&mut app, &ctx);
+        assert!(app.image_preview.as_ref().unwrap().is_fit());
+
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+        );
+        render(&mut app, &ctx);
+        assert!(app.image_preview.is_some());
+        assert!(!app.image_preview.as_ref().unwrap().is_fit());
+        assert_eq!(app.image_preview.as_ref().unwrap().zoom(), 1.0);
+
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![key(egui::Key::Space, egui::Modifiers::NONE)],
+        );
+        render(&mut app, &ctx);
+        assert!(app.image_preview.is_some());
+        assert!(app.image_preview.as_ref().unwrap().is_fit());
+    }
+
+    /// Horizontal trackpad swipe steps between album items when fitted.
+    #[test]
+    fn horizontal_trackpad_swipe_steps_album_when_fitted() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        app.attach(&ctx);
+        apply_flags(&mut app, Some("preview"));
+        render(&mut app, &ctx);
+        let initial = app.image_preview.as_ref().unwrap().message().to_owned();
+        let center = egui::pos2(590.0, 390.0);
+        frame_with(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(-80.0, 0.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Trackpad,
+                },
+            ],
+        );
+        for _ in 0..10 {
+            frame_with(&mut app, &ctx, vec![]);
+        }
+        assert_ne!(app.image_preview.as_ref().unwrap().message(), initial);
     }
 
     /// In a narrow window a long image name stays clear of the preview's
@@ -18017,7 +18203,10 @@ mod tests {
             2,
             "a zoomed photo keeps its arrows"
         );
-        let gone = frame_sized(&mut app, &ctx, 780.0, vec![egui::Event::PointerGone]);
+        let mut gone = frame_sized(&mut app, &ctx, 780.0, vec![egui::Event::PointerGone]);
+        for _ in 0..10 {
+            gone = frame_sized(&mut app, &ctx, 780.0, vec![]);
+        }
         assert!(
             controls(&gone).is_empty(),
             "leaving the window hides the arrows"
@@ -18110,6 +18299,14 @@ mod tests {
         }
     }
 
+    /// Advances enough frames (~170 ms at 60 fps) for smooth viewer zoom
+    /// transitions (130 ms) to reach their target state.
+    fn settle_preview(app: &mut App, ctx: &egui::Context) {
+        for _ in 0..10 {
+            preview_frame(app, ctx, vec![]);
+        }
+    }
+
     fn double_click_at(app: &mut App, ctx: &egui::Context, pos: egui::Pos2) {
         preview_frame(
             app,
@@ -18119,7 +18316,7 @@ mod tests {
         preview_frame(app, ctx, vec![primary(pos, false)]);
         preview_frame(app, ctx, vec![primary(pos, true)]);
         preview_frame(app, ctx, vec![primary(pos, false)]);
-        render(app, ctx);
+        settle_preview(app, ctx);
     }
 
     /// One notch of the mouse wheel zooms like the + button and the opposite
@@ -18355,6 +18552,7 @@ mod tests {
         app.actions.push(crate::model::Action::ImageActualSize);
         app.actions.push(crate::model::Action::ZoomImageIn);
         render(&mut app, &ctx);
+        settle_preview(&mut app, &ctx);
         let before = preview_frame(&mut app, &ctx, vec![]);
         let spot = (pointer - before.min) / before.size();
         wheel_at(
@@ -18434,6 +18632,7 @@ mod tests {
                 app.actions.push(crate::model::Action::ZoomImageOut);
             }
             render(&mut app, &ctx);
+            settle_preview(&mut app, &ctx);
             preview_frame(&mut app, &ctx, vec![]);
             let preview = app.image_preview.as_ref().unwrap();
             assert!(!preview.is_fit());
