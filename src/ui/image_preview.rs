@@ -121,6 +121,10 @@ fn strip_target_id() -> egui::Id {
     egui::Id::unique("viewer-strip-target")
 }
 
+fn strip_layout_id() -> egui::Id {
+    egui::Id::unique("viewer-strip-layout")
+}
+
 fn exif_cache_id() -> egui::Id {
     egui::Id::unique("image-preview-exif-cache")
 }
@@ -371,6 +375,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 "viewer-strip-centred",
             ));
             data.remove::<f32>(strip_target_id());
+            data.remove::<(f32, bool)>(strip_layout_id());
             data.remove::<ViewerZoomState>(zoom_state_id());
             data.remove::<ZoomHud>(zoom_hud_id());
             data.remove::<SwipeState>(swipe_state_id());
@@ -380,6 +385,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     };
     let album = std::mem::take(&mut app.viewer_media);
+    let prepend_delta = std::mem::take(&mut app.viewer_strip_prepend_delta);
     let palette = app.palette;
     let chrome = theater_chrome(&palette);
     // The album the viewer browses, and where this picture sits in it.
@@ -391,7 +397,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     // With no album item yet, the file's own name still says whether this is a
     // clip, so a clip is never handed to the image decoder.
     let clip = preview.shows_video(&album);
-    let strip = album.len() > 1;
+    let loading_older = app.viewer_media_loading_older
+        || app
+            .conversations
+            .get(&chat)
+            .is_some_and(|conversation| conversation.fetching_phone);
+    let strip = album.len() > 1 || (album.len() == 1 && loading_older);
     let mut actions: Vec<Action> = Vec::new();
 
     // If Escape reaches the viewer while the EXIF popover is open (for
@@ -558,6 +569,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &chat,
                     (&message, preview.card()),
                     strip_rect,
+                    prepend_delta,
                     &mut actions,
                 );
             }
@@ -2715,6 +2727,7 @@ fn strip_bar(
     chat: &str,
     current: (&str, Option<usize>),
     rect: Rect,
+    prepend_delta: usize,
     actions: &mut Vec<Action>,
 ) {
     let palette = app.palette;
@@ -2724,13 +2737,21 @@ fn strip_bar(
     ui.painter()
         .hline(rect.x_range(), rect.top() + 0.5, chrome.hairline);
     let inner = rect.shrink2(vec2(STRIP_PAD, STRIP_PAD));
+    let show_loading_older = app.viewer_media_loading_older
+        || app
+            .conversations
+            .get(chat)
+            .is_some_and(|conversation| conversation.fetching_phone);
+    let left_slots = usize::from(show_loading_older);
+    let total_slots = album.len() + left_slots;
     // Only the room the row cannot fill becomes padding. Adding half the width
     // on each side whatever the row needs made the content wider than the
     // strip, so the bar showed even for three items.
     let pitch = THUMB + STRIP_GAP;
-    let row = album.len() as f32 * THUMB + album.len().saturating_sub(1) as f32 * STRIP_GAP;
+    let row = total_slots as f32 * THUMB + total_slots.saturating_sub(1) as f32 * STRIP_GAP;
     let pad = ((inner.width() - row) * 0.5).max(0.0);
     let total_width = row + 2.0 * pad;
+    let max_scroll = (total_width - inner.width()).max(0.0);
     // The strip is centred on the current item once, when the viewer moves to
     // another one. Asking for it every frame fights the wheel and the bar: egui
     // pulls the strip back to the current thumbnail as soon as the user scrolls
@@ -2746,12 +2767,52 @@ fn strip_bar(
     if moved {
         ui.ctx().data_mut(|data| data.insert_temp(centred, key));
     }
+    let prev_layout: Option<(f32, bool)> = ui.ctx().data(|data| data.get_temp(strip_layout_id()));
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(strip_layout_id(), (pad, show_loading_older)));
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
     let strip_scroll_id = child.make_persistent_id(egui::IdSalt::new("viewer-strip"));
+    let mut current_x = egui::scroll_area::State::load(ui.ctx(), strip_scroll_id)
+        .map(|state| state.clamped_offset().x);
     let mut forced_offset: Option<f32> = None;
+    if prepend_delta > 0 {
+        // Keep the existing thumbnails visually pinned at the exact same
+        // horizontal position when older items prepend to the left.
+        let (prev_pad, prev_left_slot) = prev_layout.unwrap_or((pad, false));
+        let old_origin = prev_pad + usize::from(prev_left_slot) as f32 * pitch;
+        let new_origin = pad + (left_slots + prepend_delta) as f32 * pitch;
+        let shift = new_origin - old_origin;
+        if let Some(x) = current_x {
+            let adjusted = (x + shift).clamp(0.0, max_scroll);
+            current_x = Some(adjusted);
+            forced_offset = Some(adjusted);
+        }
+        if let Some(target) = ui
+            .ctx()
+            .data(|data| data.get_temp::<f32>(strip_target_id()))
+        {
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(strip_target_id(), (target + shift).clamp(0.0, max_scroll));
+            });
+        }
+    } else if let Some((prev_pad, prev_left_slot)) = prev_layout
+        && prev_left_slot != show_loading_older
+        && let Some(x) = current_x
+    {
+        if prev_left_slot && !show_loading_older && x > 0.0 {
+            let shift = pad - (prev_pad + pitch);
+            let adjusted = (x + shift).clamp(0.0, max_scroll);
+            current_x = Some(adjusted);
+            forced_offset = Some(adjusted);
+        } else if !prev_left_slot && show_loading_older && x > pitch {
+            let shift = (pad + pitch) - prev_pad;
+            let adjusted = (x + shift).clamp(0.0, max_scroll);
+            current_x = Some(adjusted);
+            forced_offset = Some(adjusted);
+        }
+    }
     if moved && let Some(index) = album.iter().position(is_current) {
-        let item_center = pad + index as f32 * pitch + THUMB * 0.5;
-        let max_scroll = (total_width - inner.width()).max(0.0);
+        let item_center = pad + (left_slots + index) as f32 * pitch + THUMB * 0.5;
         let target = (item_center - inner.width() * 0.5).clamp(0.0, max_scroll);
         if last.is_none() {
             // Jump immediately when the viewer first opens.
@@ -2777,9 +2838,7 @@ fn strip_bar(
             ui.ctx()
                 .data_mut(|data| data.remove::<f32>(strip_target_id()));
         } else {
-            let current_x = egui::scroll_area::State::load(ui.ctx(), strip_scroll_id)
-                .map(|state| state.clamped_offset().x)
-                .unwrap_or(target);
+            let current_x = current_x.unwrap_or(target);
             if (target - current_x).abs() < 0.75 {
                 forced_offset = Some(target);
                 ui.ctx()
@@ -2817,18 +2876,48 @@ fn strip_bar(
             return;
         }
         let thumb_top = strip_rect.center().y - THUMB * 0.5;
-        let first = (((viewport.min.x - pad) / pitch).floor() as isize - 4)
+        if show_loading_older {
+            let loader_rect =
+                Rect::from_min_size(pos2(strip_rect.min.x + pad, thumb_top), Vec2::splat(THUMB));
+            if ui.is_rect_visible(loader_rect) {
+                ui.painter()
+                    .rect_filled(loader_rect, 6.0, palette.surface_hover);
+                ui.painter().rect_stroke(
+                    loader_rect,
+                    CornerRadius::same(6),
+                    chrome.hairline,
+                    egui::StrokeKind::Inside,
+                );
+                theme::paint_spinner(ui, loader_rect, 20.0, palette.secondary);
+            }
+        }
+        let items_origin = pad + left_slots as f32 * pitch;
+        let first = (((viewport.min.x - items_origin) / pitch).floor() as isize - 4)
             .clamp(0, album.len().saturating_sub(1) as isize) as usize;
-        let last = (((viewport.max.x - pad) / pitch).ceil() as isize + 4)
+        let last = (((viewport.max.x - items_origin) / pitch).ceil() as isize + 4)
             .clamp(0, album.len().saturating_sub(1) as isize) as usize;
+        if app.viewer_media_chat.as_deref() == Some(chat) {
+            if first <= 5
+                && !app.viewer_media_loading_older
+                && (!app.viewer_media_older_exhausted || app.viewer_can_fetch_phone(chat))
+            {
+                actions.push(Action::LoadMoreViewerMedia { older: true });
+            }
+            if last + 5 >= album.len()
+                && !app.viewer_media_loading_newer
+                && !app.viewer_media_newer_exhausted
+            {
+                actions.push(Action::LoadMoreViewerMedia { older: false });
+            }
+        }
         let mut strip_downloads = 0usize;
         const MAX_STRIP_DOWNLOADS: usize = 8;
         for (index, item) in album.iter().enumerate().take(last + 1).skip(first) {
-            let x = strip_rect.min.x + pad + index as f32 * pitch;
+            let x = strip_rect.min.x + items_origin + index as f32 * pitch;
             let thumb_rect = Rect::from_min_size(pos2(x, thumb_top), Vec2::splat(THUMB));
             let response = ui.interact(
                 thumb_rect,
-                ui.scope_id().with(("strip-thumb", index)),
+                ui.scope_id().with(("strip-thumb", &item.id, item.card)),
                 Sense::click(),
             );
             if ui.is_rect_visible(thumb_rect) {
@@ -4985,6 +5074,7 @@ mod tests {
                     "chat",
                     ("m1000", None),
                     strip_rect,
+                    0,
                     &mut actions,
                 );
             },
@@ -5004,6 +5094,157 @@ mod tests {
             .filter(|action| matches!(action, Action::Download { manual: false, .. }))
             .count();
         assert_eq!(downloads, 8);
+    }
+
+    #[test]
+    fn strip_bar_triggers_paging_near_ends_and_preserves_scroll_on_prepend() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(dir.path()),
+            crate::settings::Settings::default(),
+        );
+        app.viewer_media_chat = Some("chat".into());
+        let make_item = |i: usize| MediaItem {
+            id: format!("m{i}"),
+            card: None,
+            timestamp: i as i64,
+            video: false,
+            hd: false,
+            path: None,
+            thumbnail: None,
+            sender: String::new(),
+            sender_name: None,
+        };
+        let album: Vec<MediaItem> = (100..200).map(make_item).collect();
+        let ctx = egui::Context::default();
+        let strip_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, STRIP));
+
+        // Near the left edge -> requests older items.
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(strip_rect),
+                ..Default::default()
+            },
+            |ui| {
+                strip_bar(
+                    &app,
+                    ui,
+                    &album,
+                    "chat",
+                    ("m101", None),
+                    strip_rect,
+                    0,
+                    &mut actions,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::LoadMoreViewerMedia { older: true })),
+            "left edge of strip triggers older page load"
+        );
+
+        // Prepend 50 older items (m50..m99) and run with prepend_delta = 50:
+        // horizontal scroll offset must advance by ~50 * pitch so existing
+        // thumbnails stay pinned on screen without jumping.
+        let inner = strip_rect.shrink2(vec2(STRIP_PAD, STRIP_PAD));
+        let scroll_id = egui::IdSalt::new("viewer-strip");
+        let pitch = THUMB + STRIP_GAP;
+        let prepended: Vec<MediaItem> = (50..200).map(make_item).collect();
+        let mut recorded_offset = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(strip_rect),
+                ..Default::default()
+            },
+            |ui| {
+                let mut actions = Vec::new();
+                strip_bar(
+                    &app,
+                    ui,
+                    &prepended,
+                    "chat",
+                    ("m101", None),
+                    strip_rect,
+                    50,
+                    &mut actions,
+                );
+                let child = ui.new_child(UiBuilder::new().max_rect(inner));
+                let persistent = child.make_persistent_id(scroll_id);
+                recorded_offset = egui::scroll_area::State::load(ui.ctx(), persistent)
+                    .map(|state| state.clamped_offset().x);
+            },
+        );
+        output.textures_delta.clear();
+        let offset = recorded_offset.expect("strip scroll state present");
+        assert!(
+            (offset - 50.0 * pitch).abs() < pitch,
+            "expected scroll offset shifted by ~50*pitch ({}), got {offset}",
+            50.0 * pitch
+        );
+
+        // Near the right edge -> requests newer items.
+        let ctx_right = egui::Context::default();
+        let mut actions = Vec::new();
+        let mut output = ctx_right.run_ui(
+            egui::RawInput {
+                screen_rect: Some(strip_rect),
+                ..Default::default()
+            },
+            |ui| {
+                strip_bar(
+                    &app,
+                    ui,
+                    &prepended,
+                    "chat",
+                    ("m198", None),
+                    strip_rect,
+                    0,
+                    &mut actions,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::LoadMoreViewerMedia { older: false })),
+            "right edge of strip triggers newer page load"
+        );
+
+        // While loading older (or fetching from phone), the left loading tile
+        // renders without emitting duplicate LoadMoreViewerMedia requests.
+        app.viewer_media_loading_older = true;
+        let ctx_loading = egui::Context::default();
+        let mut actions = Vec::new();
+        let mut output = ctx_loading.run_ui(
+            egui::RawInput {
+                screen_rect: Some(strip_rect),
+                ..Default::default()
+            },
+            |ui| {
+                strip_bar(
+                    &app,
+                    ui,
+                    &prepended,
+                    "chat",
+                    ("m50", None),
+                    strip_rect,
+                    0,
+                    &mut actions,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::LoadMoreViewerMedia { older: true })),
+            "in-flight older load suppresses duplicate older page requests"
+        );
     }
 
     #[test]

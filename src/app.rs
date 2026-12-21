@@ -35,6 +35,9 @@ fn download_notice(locale: crate::i18n::Locale, error: String) -> String {
 
 /// Initial and incremental message-page size.
 pub const PAGE: usize = 60;
+/// Distance from either end of `viewer_media` at which stepping triggers
+/// loading the next archive page.
+const VIEWER_PAGE_THRESHOLD: usize = 20;
 /// Minimum delay between phone history requests.
 const PHONE_COOLDOWN: Duration = Duration::from_secs(6);
 /// WhatsApp message-edit window.
@@ -954,6 +957,20 @@ pub struct App {
     /// album reaches messages the transcript has not paged in, so their
     /// progress and their failure have nowhere else to live.
     pub viewer_media_state: HashMap<String, MediaState>,
+    /// Whether an older or newer page of `viewer_media` is in flight from the
+    /// local archive.
+    pub viewer_media_loading_older: bool,
+    pub viewer_media_loading_newer: bool,
+    /// Whether the local archive has no older or newer media beyond the bounds
+    /// currently held in `viewer_media`.
+    pub viewer_media_older_exhausted: bool,
+    pub viewer_media_newer_exhausted: bool,
+    /// Number of older items prepended to `viewer_media` since the bottom
+    /// filmstrip last adjusted its horizontal scroll offset.
+    pub(crate) viewer_strip_prepend_delta: usize,
+    /// The reader pressed Left at index 0 while older items were loading; step
+    /// onto the newly arrived previous item once it prepends.
+    viewer_step_back_pending: bool,
     /// Message bodies registered for transcript copy formatting.
     pub copy_rows: std::sync::Arc<std::sync::Mutex<Vec<crate::transcript::Row>>>,
     /// Previous message-list rect used by the selection hook.
@@ -2016,6 +2033,12 @@ impl App {
             viewer_media: Vec::new(),
             viewer_media_chat: None,
             viewer_media_state: HashMap::new(),
+            viewer_media_loading_older: false,
+            viewer_media_loading_newer: false,
+            viewer_media_older_exhausted: false,
+            viewer_media_newer_exhausted: false,
+            viewer_strip_prepend_delta: 0,
+            viewer_step_back_pending: false,
             copy_rows: Default::default(),
             selection_view: Default::default(),
             gif_query: String::new(),
@@ -2421,9 +2444,7 @@ impl App {
         self.recording = None;
         self.camera = None;
         self.image_preview = None;
-        self.viewer_media.clear();
-        self.viewer_media_chat = None;
-        self.viewer_media_state.clear();
+        self.clear_viewer_media();
         // The offline episode announced was the previous account's link.
         self.announced_offline = false;
         self.announced_connecting = false;
@@ -5066,6 +5087,18 @@ impl App {
                 // account that is not on screen, arrives too late to matter.
                 if live && self.viewer_media_chat.as_deref() == Some(chat.as_str()) {
                     self.viewer_media = items;
+                    self.reset_viewer_media_paging();
+                }
+            }
+            Event::ChatMediaPage {
+                chat,
+                anchor,
+                older,
+                items,
+                has_more,
+            } => {
+                if live && self.viewer_media_chat.as_deref() == Some(chat.as_str()) {
+                    self.handle_viewer_media_page(&chat, &anchor, older, items, has_more);
                 }
             }
             Event::ChatUpdated(chat) => {
@@ -5109,6 +5142,13 @@ impl App {
                 // A message that arrives while the viewer is open joins its album.
                 if !older {
                     self.refresh_viewer_album(&chat);
+                } else if live
+                    && !messages_empty
+                    && self.viewer_media_chat.as_deref() == Some(chat.as_str())
+                    && (self.viewer_media_older_exhausted || self.viewer_media.is_empty())
+                {
+                    self.viewer_media_older_exhausted = false;
+                    self.load_older_viewer_media_from_archive(&chat);
                 }
                 // A replied message the keys wait for is in the chat on
                 // screen; another account's chat of the same id is not it.
@@ -5179,6 +5219,12 @@ impl App {
             Event::ChatSharedChanged(chat) => {
                 if live {
                     self.refresh_info_media(&chat);
+                    if self.viewer_media_chat.as_deref() == Some(chat.as_str())
+                        && (self.viewer_media_older_exhausted || self.viewer_media.is_empty())
+                    {
+                        self.viewer_media_older_exhausted = false;
+                        self.load_older_viewer_media_from_archive(&chat);
+                    }
                 }
             }
             Event::ChatHits {
@@ -5713,7 +5759,8 @@ impl App {
             }
             Event::SyncProgress(percent) => self.sync_percent = Some(percent),
             Event::OlderFetched { chat, more, silent } => {
-                let conversation = self.conversations.entry(chat).or_default();
+                let viewer_match = live && self.viewer_media_chat.as_deref() == Some(chat.as_str());
+                let conversation = self.conversations.entry(chat.clone()).or_default();
                 if silent {
                     // A background page is not an answer to a request the
                     // reader made: it must not clear the spinner of a
@@ -5727,13 +5774,20 @@ impl App {
                     // reading what the page just filed, and the page stays
                     // out of sight until the chat is opened again.
                     conversation.complete = false;
+                    if viewer_match
+                        && (self.viewer_media_older_exhausted || self.viewer_media.is_empty())
+                    {
+                        self.viewer_media_older_exhausted = false;
+                        self.load_older_viewer_media_from_archive(&chat);
+                    }
                     return;
                 }
+                let delivered = conversation.phone_delivered;
                 conversation.fetching_phone = false;
                 conversation.phone_explicit = false;
                 conversation.phone_exhausted = !more;
                 conversation.phone_answered = Some(Instant::now());
-                if conversation.phone_delivered {
+                if delivered {
                     conversation.phone_misses = 0;
                 } else {
                     conversation.phone_misses = (conversation.phone_misses + 1).min(7);
@@ -5741,6 +5795,16 @@ impl App {
                 conversation.phone_delivered = false;
                 // Page the archive again after phone history arrives.
                 conversation.complete = false;
+                if viewer_match {
+                    if (delivered || more)
+                        && (self.viewer_media_older_exhausted || self.viewer_media.is_empty())
+                    {
+                        self.viewer_media_older_exhausted = false;
+                        self.load_older_viewer_media_from_archive(&chat);
+                    } else if !delivered && !more {
+                        self.viewer_step_back_pending = false;
+                    }
+                }
             }
             Event::ReceiptsPrivacy { disabled } => self.account_receipts_off = disabled,
             Event::AccountPrivacy { values, failed } => {
@@ -6387,9 +6451,7 @@ impl App {
                     // to the account that left: close it and release the clip.
                     self.video.stop();
                     self.image_preview = None;
-                    self.viewer_media.clear();
-                    self.viewer_media_chat = None;
-                    self.viewer_media_state.clear();
+                    self.clear_viewer_media();
                 }
                 self.link = status;
                 // The password guarded chats that are gone now; a forgotten
@@ -7143,6 +7205,22 @@ impl App {
         }
     }
 
+    fn clear_viewer_media(&mut self) {
+        self.viewer_media.clear();
+        self.viewer_media_chat = None;
+        self.viewer_media_state.clear();
+        self.reset_viewer_media_paging();
+    }
+
+    fn reset_viewer_media_paging(&mut self) {
+        self.viewer_media_loading_older = false;
+        self.viewer_media_loading_newer = false;
+        self.viewer_media_older_exhausted = false;
+        self.viewer_media_newer_exhausted = false;
+        self.viewer_strip_prepend_delta = 0;
+        self.viewer_step_back_pending = false;
+    }
+
     /// Asks for the viewer's album again, anchored on what is on screen, so
     /// a message that arrives or is deleted while the viewer is open shows
     /// up there instead of waiting for the next open. Only for the account on
@@ -7159,6 +7237,194 @@ impl App {
             chat: chat.to_owned(),
             around,
         });
+    }
+
+    /// Requests the next older page of `chat`'s album from the local archive
+    /// (or refreshes the whole album when it is currently empty). Used when
+    /// newly fetched phone history lands in SQLite while the viewer is open.
+    fn load_older_viewer_media_from_archive(&mut self, chat: &str) {
+        if self.events_hidden
+            || self.viewer_media_chat.as_deref() != Some(chat)
+            || self.viewer_media_loading_older
+        {
+            return;
+        }
+        let Some(anchor) = self.viewer_media.first().map(|item| item.id.clone()) else {
+            self.refresh_viewer_album(chat);
+            return;
+        };
+        self.viewer_media_loading_older = true;
+        self.backend.send(Command::LoadChatMediaPage {
+            chat: chat.to_owned(),
+            anchor,
+            older: true,
+        });
+    }
+
+    /// Reports whether the viewer can ask the phone for older history of `chat`
+    /// right now without hitting an active request, exhaustion, or cooldown.
+    pub(crate) fn viewer_can_fetch_phone(&self, chat: &str) -> bool {
+        let account = &self.accounts[self.active];
+        if !matches!(account.link, LinkStatus::Connected) {
+            return false;
+        }
+        match account.conversations.get(chat) {
+            None => true,
+            Some(conversation) => {
+                if conversation.phone_exhausted || conversation.fetching_phone {
+                    return false;
+                }
+                let cooldown = (PHONE_COOLDOWN * 2u32.pow(conversation.phone_misses))
+                    .min(Duration::from_secs(600));
+                conversation
+                    .phone_answered
+                    .is_none_or(|answered| answered.elapsed() >= cooldown)
+            }
+        }
+    }
+
+    /// Loads another older (`older == true`) or newer (`older == false`) page
+    /// of the viewer's album from the local archive, and falls through to
+    /// WhatsApp phone history (`fetch_older`) once the local archive has no
+    /// older media left.
+    fn load_more_viewer_media(&mut self, older: bool) {
+        let Some(chat) = self.viewer_media_chat.clone() else {
+            return;
+        };
+        if self
+            .image_preview
+            .as_ref()
+            .is_none_or(PreviewState::stands_alone)
+        {
+            return;
+        }
+        if older {
+            if self.viewer_media_loading_older {
+                return;
+            }
+            if self.viewer_media_older_exhausted {
+                self.ensure_loaded(&chat);
+                self.fetch_older(&chat, true);
+                return;
+            }
+            let Some(anchor) = self.viewer_media.first().map(|item| item.id.clone()) else {
+                return;
+            };
+            self.viewer_media_loading_older = true;
+            self.backend.send(Command::LoadChatMediaPage {
+                chat,
+                anchor,
+                older: true,
+            });
+        } else {
+            if self.viewer_media_loading_newer || self.viewer_media_newer_exhausted {
+                return;
+            }
+            let Some(anchor) = self.viewer_media.last().map(|item| item.id.clone()) else {
+                return;
+            };
+            self.viewer_media_loading_newer = true;
+            self.backend.send(Command::LoadChatMediaPage {
+                chat,
+                anchor,
+                older: false,
+            });
+        }
+    }
+
+    /// Merges an older or newer archive media page into `viewer_media`,
+    /// deduplicating by `(id, card)` and preserving the strip scroll position
+    /// when older items prepend.
+    fn handle_viewer_media_page(
+        &mut self,
+        chat: &str,
+        anchor: &str,
+        older: bool,
+        items: Vec<crate::model::MediaItem>,
+        has_more: bool,
+    ) {
+        if older {
+            self.viewer_media_loading_older = false;
+            let boundary_matches = self.viewer_media.is_empty()
+                || self
+                    .viewer_media
+                    .first()
+                    .is_some_and(|item| item.id == anchor);
+            if !boundary_matches {
+                return;
+            }
+            self.viewer_media_older_exhausted = !has_more;
+            let mut existing: HashSet<(String, Option<usize>)> = self
+                .viewer_media
+                .iter()
+                .map(|item| (item.id.clone(), item.card))
+                .collect();
+            let mut fresh = Vec::with_capacity(items.len());
+            for item in items {
+                if existing.insert((item.id.clone(), item.card)) {
+                    fresh.push(item);
+                }
+            }
+            let added = fresh.len();
+            if added > 0 {
+                fresh.append(&mut self.viewer_media);
+                self.viewer_media = fresh;
+                self.viewer_strip_prepend_delta =
+                    self.viewer_strip_prepend_delta.saturating_add(added);
+                if std::mem::take(&mut self.viewer_step_back_pending)
+                    && self
+                        .image_preview
+                        .as_ref()
+                        .and_then(|preview| preview.position(&self.viewer_media))
+                        == Some(added)
+                {
+                    let item = self.viewer_media[added - 1].clone();
+                    if self.video.message() != Some(item.id.as_str())
+                        || self
+                            .image_preview
+                            .as_ref()
+                            .is_some_and(|preview| preview.motion().is_some())
+                    {
+                        self.video.stop();
+                    }
+                    let path = item.path.clone();
+                    if let Some(preview) = &mut self.image_preview {
+                        preview.show_album_item(path, item.id.clone(), item.card);
+                    }
+                }
+            } else if !has_more && self.viewer_step_back_pending {
+                self.ensure_loaded(chat);
+                self.fetch_older(chat, true);
+                let fetching = self
+                    .conversations
+                    .get(chat)
+                    .is_some_and(|conversation| conversation.fetching_phone);
+                if !fetching {
+                    self.viewer_step_back_pending = false;
+                }
+            }
+        } else {
+            self.viewer_media_loading_newer = false;
+            let boundary_matches = self.viewer_media.is_empty()
+                || self
+                    .viewer_media
+                    .last()
+                    .is_some_and(|item| item.id == anchor);
+            if !boundary_matches {
+                return;
+            }
+            self.viewer_media_newer_exhausted = !has_more;
+            let mut existing: HashSet<(String, Option<usize>)> = self
+                .viewer_media
+                .iter()
+                .map(|item| (item.id.clone(), item.card))
+                .collect();
+            for item in items {
+                if existing.insert((item.id.clone(), item.card)) {
+                    self.viewer_media.push(item);
+                }
+            }
+        }
     }
 
     /// Drops a message from the viewer's album and from its download
@@ -9390,9 +9656,7 @@ impl App {
                 self.video.stop();
                 self.video.set_expanded(false);
                 self.image_preview = None;
-                self.viewer_media.clear();
-                self.viewer_media_chat = None;
-                self.viewer_media_state.clear();
+                self.clear_viewer_media();
                 self.refocus_composer(ctx);
             }
             Action::PreviewSticker(path) => {
@@ -9452,11 +9716,11 @@ impl App {
                 if self.image_preview.is_none() {
                     return;
                 }
-                let Some(item) = self
+                self.viewer_step_back_pending = false;
+                let Some(index) = self
                     .viewer_media
                     .iter()
-                    .find(|item| item.id == message && item.card == card)
-                    .cloned()
+                    .position(|item| item.id == message && item.card == card)
                 else {
                     // The photo on screen, back from its motion clip, even
                     // when the album does not hold it.
@@ -9470,6 +9734,7 @@ impl App {
                     }
                     return;
                 };
+                let item = self.viewer_media[index].clone();
                 // Stepping away from a clip that was playing stops it, and so
                 // does going back from a motion clip to its photo.
                 if self.video.message() != Some(item.id.as_str())
@@ -9487,6 +9752,12 @@ impl App {
                 let path = item.path.clone();
                 if let Some(preview) = &mut self.image_preview {
                     preview.show_album_item(path, item.id.clone(), item.card);
+                }
+                if index < VIEWER_PAGE_THRESHOLD {
+                    self.load_more_viewer_media(true);
+                }
+                if index + VIEWER_PAGE_THRESHOLD >= self.viewer_media.len() {
+                    self.load_more_viewer_media(false);
                 }
             }
             Action::ViewerStep(step) => {
@@ -9509,13 +9780,28 @@ impl App {
                 let Some(index) = preview.position(&self.viewer_media) else {
                     return;
                 };
-                // Stepping stops at either end of the album, as it always has.
+                // Stepping stops at either end of the currently loaded album,
+                // and asks for another page (or older phone history) beyond it.
                 let Some(next) = index
                     .checked_add_signed(isize::from(step))
                     .filter(|next| *next < self.viewer_media.len())
                 else {
+                    if step < 0 {
+                        self.load_more_viewer_media(true);
+                        let fetching_phone = self
+                            .viewer_media_chat
+                            .as_deref()
+                            .and_then(|chat| self.conversations.get(chat))
+                            .is_some_and(|conversation| conversation.fetching_phone);
+                        self.viewer_step_back_pending =
+                            self.viewer_media_loading_older || fetching_phone;
+                    } else if step > 0 {
+                        self.viewer_step_back_pending = false;
+                        self.load_more_viewer_media(false);
+                    }
                     return;
                 };
+                self.viewer_step_back_pending = false;
                 let item = self.viewer_media[next].clone();
                 // Stepping away from a clip that was playing stops it, so its
                 // sound does not carry over a photo.
@@ -9527,7 +9813,14 @@ impl App {
                 if let Some(preview) = &mut self.image_preview {
                     preview.show_album_item(path, item.id.clone(), item.card);
                 }
+                if next < VIEWER_PAGE_THRESHOLD {
+                    self.load_more_viewer_media(true);
+                }
+                if next + VIEWER_PAGE_THRESHOLD >= self.viewer_media.len() {
+                    self.load_more_viewer_media(false);
+                }
             }
+            Action::LoadMoreViewerMedia { older } => self.load_more_viewer_media(older),
             Action::OpenFile(path) => self.open_in_another_app(path, |path| {
                 open::that_detached(path).map_err(|error| error.to_string())
             }),
@@ -12894,9 +13187,7 @@ impl App {
             !preview.stands_alone() && self.open_chat.as_deref() != Some(preview.chat())
         }) {
             self.image_preview = None;
-            self.viewer_media.clear();
-            self.viewer_media_chat = None;
-            self.viewer_media_state.clear();
+            self.clear_viewer_media();
         }
         // Larger frames while the viewer or a status card shows the clip,
         // the bubble's size otherwise. Only a clip on the viewer plays while
@@ -12962,12 +13253,9 @@ impl App {
         if self.video.message() != Some(preview.message()) {
             self.video.stop();
         }
-        self.viewer_media.clear();
-        self.viewer_media_state.clear();
+        self.clear_viewer_media();
         // A profile picture has no album to ask for.
-        if preview.stands_alone() {
-            self.viewer_media_chat = None;
-        } else {
+        if !preview.stands_alone() {
             self.viewer_media_chat = Some(preview.chat().to_owned());
             // Pre-seed the album from `info_media` when already loaded for this
             // chat so opening a tile from Info -> Media shows the bottom strip
@@ -20005,6 +20293,229 @@ mod tests {
         );
         app.apply(Action::ViewerStep(-1), &ctx);
         assert_eq!(app.image_preview.as_ref().unwrap().message(), "m1");
+    }
+
+    #[test]
+    fn viewer_media_pages_older_and_newer_and_fetches_phone_history_at_start() {
+        let ctx = egui::Context::default();
+        let chat = "1@s.whatsapp.net";
+        let make_item = |n: usize| crate::model::MediaItem {
+            card: None,
+            id: format!("m{n}"),
+            timestamp: n as i64,
+            video: false,
+            hd: false,
+            path: Some(PathBuf::from(format!("/fixture/{n}.png"))),
+            thumbnail: None,
+            sender: String::new(),
+            sender_name: None,
+        };
+
+        let mut app = app();
+        let (backend, mut commands, events) = Backend::recording_with_events();
+        app.backend = backend;
+        app.link = LinkStatus::Connected;
+        app.chats.push(Chat::new(chat.into(), "Ada".into()));
+
+        // Seed a 200-item middle window (m100..m299) and open on m120.
+        app.viewer_media = (100..300).map(make_item).collect();
+        app.viewer_media_chat = Some(chat.into());
+        app.image_preview = Some(PreviewState::new(
+            Some(PathBuf::from("/fixture/120.png")),
+            chat.into(),
+            "m120".into(),
+        ));
+
+        // Stepping to index 19 (< 20) triggers an older archive page anchored at m100.
+        app.apply(Action::ViewerStep(-1), &ctx);
+        assert_eq!(app.image_preview.as_ref().unwrap().message(), "m119");
+        assert!(app.viewer_media_loading_older);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::LoadChatMediaPage {
+                chat: ref c,
+                anchor: ref a,
+                older: true,
+            }) if c == chat && a == "m100"
+        ));
+
+        // Deliver older page m50..m100 (including a duplicate boundary m100 to
+        // verify deduplication) with has_more == false (local archive exhausted).
+        let mut older_items: Vec<_> = (50..=100).map(make_item).collect();
+        // Add an older carousel message (m49) with two cards to check dedup by (id, card).
+        let mut card0 = make_item(49);
+        card0.card = Some(0);
+        let mut card1 = make_item(49);
+        card1.card = Some(1);
+        older_items.insert(0, card1);
+        older_items.insert(0, card0);
+        events
+            .send(Event::ChatMediaPage {
+                chat: chat.into(),
+                anchor: "m100".into(),
+                older: true,
+                items: older_items,
+                has_more: false,
+            })
+            .unwrap();
+        app.handle_events();
+
+        assert!(!app.viewer_media_loading_older);
+        assert!(app.viewer_media_older_exhausted);
+        // 50 unique items (m50..m99) + 2 carousel cards of m49 = 52 prepended.
+        assert_eq!(app.viewer_media.len(), 252);
+        assert_eq!(app.viewer_strip_prepend_delta, 52);
+        assert_eq!(
+            (app.viewer_media[0].id.as_str(), app.viewer_media[0].card),
+            ("m49", Some(0))
+        );
+        assert_eq!(
+            (app.viewer_media[1].id.as_str(), app.viewer_media[1].card),
+            ("m49", Some(1))
+        );
+        assert_eq!(app.viewer_media[2].id, "m50");
+        assert_eq!(app.viewer_media[52].id, "m100");
+        // No duplicate m100.
+        assert_eq!(
+            app.viewer_media.iter().filter(|i| i.id == "m100").count(),
+            1
+        );
+
+        // Jump near the newer end (m285) -> triggers newer archive page anchored at m299.
+        app.apply(
+            Action::ViewImage {
+                message: "m285".into(),
+                card: None,
+            },
+            &ctx,
+        );
+        assert!(app.viewer_media_loading_newer);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::LoadChatMediaPage {
+                chat: ref c,
+                anchor: ref a,
+                older: false,
+            }) if c == chat && a == "m299"
+        ));
+
+        // Deliver newer page m299..m310 (with duplicate m299) and has_more == false.
+        events
+            .send(Event::ChatMediaPage {
+                chat: chat.into(),
+                anchor: "m299".into(),
+                older: false,
+                items: (299..310).map(make_item).collect(),
+                has_more: false,
+            })
+            .unwrap();
+        app.handle_events();
+        assert!(!app.viewer_media_loading_newer);
+        assert!(app.viewer_media_newer_exhausted);
+        assert_eq!(app.viewer_media.len(), 262);
+        assert_eq!(app.viewer_media.last().unwrap().id, "m309");
+        assert_eq!(
+            app.viewer_media.iter().filter(|i| i.id == "m299").count(),
+            1
+        );
+
+        // Jump to index 0 (m49, card 0) and press Left -> local archive is
+        // exhausted, so ensure_loaded + fetch_older(chat, true) run!
+        app.apply(
+            Action::ViewImage {
+                message: "m49".into(),
+                card: Some(0),
+            },
+            &ctx,
+        );
+        // Drain ensure_loaded / fetch_older triggered on jumping to index 0.
+        let mut saw_fetch_older = false;
+        while let Ok(cmd) = commands.try_recv() {
+            if matches!(
+                cmd,
+                Command::FetchOlder {
+                    chat: ref c,
+                    explicit: true,
+                } if c == chat
+            ) {
+                saw_fetch_older = true;
+            }
+        }
+        assert!(
+            saw_fetch_older,
+            "exhausted local archive triggers phone fetch_older"
+        );
+        assert!(app.conversations[chat].fetching_phone);
+
+        // Pressing Left at index 0 while fetching queues a pending step-back.
+        app.apply(Action::ViewerStep(-1), &ctx);
+        assert_eq!(app.image_preview.as_ref().unwrap().message(), "m49");
+
+        // Phone history arrives: clears viewer_media_older_exhausted and immediately
+        // requests LoadChatMediaPage { older: true } anchored on m49.
+        events
+            .send(Event::Messages {
+                chat: chat.into(),
+                messages: vec![message(chat, "m48", 48)],
+                older: true,
+                complete: false,
+            })
+            .unwrap();
+        events
+            .send(Event::OlderFetched {
+                chat: chat.into(),
+                more: true,
+                silent: false,
+            })
+            .unwrap();
+        app.handle_events();
+
+        assert!(!app.viewer_media_older_exhausted);
+        assert!(app.viewer_media_loading_older);
+        assert!(!app.conversations[chat].fetching_phone);
+        let page_cmds: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|cmd| {
+                matches!(
+                    cmd,
+                    Command::LoadChatMediaPage {
+                        chat: c,
+                        anchor: a,
+                        older: true,
+                    } if c == chat && a == "m49"
+                )
+            })
+            .collect();
+        assert_eq!(
+            page_cmds.len(),
+            1,
+            "exactly one archive page request follows phone history arrival"
+        );
+
+        // Newly archived photo m48 arrives -> prepends and completes the pending step-back!
+        events
+            .send(Event::ChatMediaPage {
+                chat: chat.into(),
+                anchor: "m49".into(),
+                older: true,
+                items: vec![make_item(48)],
+                has_more: false,
+            })
+            .unwrap();
+        app.handle_events();
+        assert_eq!(app.viewer_media[0].id, "m48");
+        assert_eq!(
+            app.image_preview.as_ref().unwrap().message(),
+            "m48",
+            "pending step-back advances onto the newly arrived previous photo"
+        );
+
+        // Closing the viewer resets all paging flags.
+        app.apply(Action::CloseImagePreview, &ctx);
+        assert!(!app.viewer_media_loading_older);
+        assert!(!app.viewer_media_loading_newer);
+        assert!(!app.viewer_media_older_exhausted);
+        assert!(!app.viewer_media_newer_exhausted);
+        assert_eq!(app.viewer_strip_prepend_delta, 0);
     }
 
     /// An album item whose attachment is not here yet keeps that state. It is

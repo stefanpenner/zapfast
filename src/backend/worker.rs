@@ -2613,6 +2613,7 @@ impl Worker {
                     | Event::ChatShared { .. }
                     | Event::ChatSharedChanged(_)
                     | Event::ChatMedia { .. }
+                    | Event::ChatMediaPage { .. }
                     | Event::Statuses(_)
             )
         {
@@ -3165,6 +3166,28 @@ impl Worker {
                 chat,
                 around,
                 items,
+            }),
+            Err(error) => self.emit(Event::Error(error.to_string())),
+        }
+    }
+
+    /// Hands an older or newer page of the chat's viewer album to the
+    /// interface, strictly beyond `anchor`.
+    fn emit_chat_media_page(&mut self, chat: ChatId, anchor: String, older: bool) {
+        let page = if older {
+            self.archive
+                .gallery_before_page(&chat, &anchor, crate::archive::GALLERY_PAGE)
+        } else {
+            self.archive
+                .gallery_after_page(&chat, &anchor, crate::archive::GALLERY_PAGE)
+        };
+        match page {
+            Ok((items, has_more)) => self.emit(Event::ChatMediaPage {
+                chat,
+                anchor,
+                older,
+                items,
+                has_more,
             }),
             Err(error) => self.emit(Event::Error(error.to_string())),
         }
@@ -8720,6 +8743,11 @@ impl Worker {
             } => self.download_media(chat, message, card, manual),
             Command::FetchAvatar { id, full, force } => self.fetch_avatar(id, full, force),
             Command::LoadChatMedia { chat, around } => self.emit_chat_media(chat, around),
+            Command::LoadChatMediaPage {
+                chat,
+                anchor,
+                older,
+            } => self.emit_chat_media_page(chat, anchor, older),
             Command::EditText {
                 chat,
                 id,
@@ -20969,6 +20997,22 @@ mod tests {
                 .try_iter()
                 .any(|event| matches!(event, Event::ChatMedia { .. })),
             "the album arrives once lock state is confirmed"
+        );
+        unconfirmed(&mut worker);
+        worker.emit_chat_media_page(PEER.into(), "photo".into(), true);
+        assert!(
+            !events
+                .try_iter()
+                .any(|event| matches!(event, Event::ChatMediaPage { .. })),
+            "album pages are withheld while lock state is unknown"
+        );
+        worker.preferences_recovered(0, false, false);
+        worker.emit_chat_media_page(PEER.into(), "photo".into(), true);
+        assert!(
+            events
+                .try_iter()
+                .any(|event| matches!(event, Event::ChatMediaPage { .. })),
+            "album pages arrive once lock state is confirmed"
         );
     }
     /// A chat opened while lock state was still being recovered asked for its

@@ -346,6 +346,14 @@ pub enum Command {
         chat: ChatId,
         around: Option<String>,
     },
+    /// Another page of a chat's photos and playable videos strictly before
+    /// (`older == true`) or after (`older == false`) `anchor`, answered by
+    /// `Event::ChatMediaPage`.
+    LoadChatMediaPage {
+        chat: ChatId,
+        anchor: String,
+        older: bool,
+    },
     Download {
         /// Asked for by the reader: no size limit, a deadline that grows
         /// with the file.
@@ -1458,6 +1466,16 @@ pub enum Event {
         chat: ChatId,
         around: Option<String>,
         items: Vec<crate::model::MediaItem>,
+    },
+    /// Another page of a chat's photos and playable videos, oldest first,
+    /// answering `Command::LoadChatMediaPage`. `has_more` reports whether the
+    /// archive holds still more items beyond this page in the same direction.
+    ChatMediaPage {
+        chat: ChatId,
+        anchor: String,
+        older: bool,
+        items: Vec<crate::model::MediaItem>,
+        has_more: bool,
     },
     ChatUpdated(Box<Chat>),
     /// Active pins of one chat, for the line under its header.

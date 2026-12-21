@@ -3263,6 +3263,12 @@ pub enum Action {
     /// Moves the viewer to the next (`1`) or previous (`-1`) item of the album:
     /// the Right and Left arrow keys, and the arrows over the picture.
     ViewerStep(i8),
+    /// Loads another page of older (`older == true`) or newer (`older == false`)
+    /// items into the viewer's album, or requests older phone history once the
+    /// local archive has no older media left.
+    LoadMoreViewerMedia {
+        older: bool,
+    },
     /// Shows one item of the album the viewer already has, by message id.
     ViewImage {
         message: String,

@@ -2898,7 +2898,7 @@ impl Archive {
     pub fn gallery_media(&self, chat: &str, limit: usize) -> Result<Vec<MediaItem>> {
         // The query walks the newest first, so the page is turned back round:
         // the strip and the stepping both read oldest to newest.
-        let mut list = self.gallery_query(
+        let (mut list, _) = self.gallery_query(
             "SELECT id, timestamp, content, thumbnail, sender, sender_name FROM messages
              WHERE chat = ?1 AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
@@ -2909,6 +2909,16 @@ impl Archive {
         )?;
         list.reverse();
         Ok(list)
+    }
+
+    fn gallery_anchor(&self, chat: &str, message: &str) -> Result<Option<(i64, i64)>> {
+        self.connection
+            .query_row(
+                "SELECT timestamp, rowid FROM messages WHERE chat = ?1 AND id = ?2",
+                params![chat, message],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()
     }
 
     /// The album around one message, oldest first: the newest items at or
@@ -2924,22 +2934,14 @@ impl Archive {
         message: &str,
         limit: usize,
     ) -> Result<Vec<MediaItem>> {
-        let anchor = self
-            .connection
-            .query_row(
-                "SELECT timestamp, rowid FROM messages WHERE chat = ?1 AND id = ?2",
-                params![chat, message],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-            )
-            .optional()?;
-        let Some((timestamp, rowid)) = anchor else {
+        let Some((timestamp, rowid)) = self.gallery_anchor(chat, message)? else {
             return self.gallery_media(chat, limit);
         };
         // Half the page looks forward, so stepping works both ways from the
         // item the viewer opened on.
         let ahead = limit / 2;
         let behind = limit - ahead;
-        let mut list = self.gallery_query(
+        let (mut list, _) = self.gallery_query(
             "SELECT id, timestamp, content, thumbnail, sender, sender_name FROM messages
              WHERE chat = ?1 AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
@@ -2950,7 +2952,7 @@ impl Archive {
             true,
         )?;
         list.reverse();
-        let mut newer = self.gallery_query(
+        let (mut newer, _) = self.gallery_query(
             "SELECT id, timestamp, content, thumbnail, sender, sender_name FROM messages
              WHERE chat = ?1 AND json_valid(content)
              AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
@@ -2964,7 +2966,81 @@ impl Archive {
         Ok(list)
     }
 
-    /// Runs one album query and maps its rows, in the order the query asks for.
+    /// Up to `limit` older album items strictly before `before_id`, oldest
+    /// first. Returns an empty list if `before_id` is not in the archive or
+    /// has nothing older.
+    pub fn gallery_before(
+        &self,
+        chat: &str,
+        before_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MediaItem>> {
+        Ok(self.gallery_before_page(chat, before_id, limit)?.0)
+    }
+
+    /// Like [`Self::gallery_before`], also reporting whether the archive holds
+    /// at least one more older album item beyond this page.
+    pub(crate) fn gallery_before_page(
+        &self,
+        chat: &str,
+        before_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<MediaItem>, bool)> {
+        let Some((timestamp, rowid)) = self.gallery_anchor(chat, before_id)? else {
+            return Ok((Vec::new(), false));
+        };
+        let (mut list, has_more) = self.gallery_query(
+            "SELECT id, timestamp, content, thumbnail, sender, sender_name FROM messages
+             WHERE chat = ?1 AND json_valid(content)
+             AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
+             AND (timestamp < ?2 OR (timestamp = ?2 AND rowid < ?3))
+             ORDER BY timestamp DESC, rowid DESC",
+            params![chat, timestamp, rowid],
+            limit,
+            true,
+        )?;
+        list.reverse();
+        Ok((list, has_more))
+    }
+
+    /// Up to `limit` newer album items strictly after `after_id`, oldest
+    /// first. Returns an empty list if `after_id` is not in the archive or
+    /// has nothing newer.
+    pub fn gallery_after(
+        &self,
+        chat: &str,
+        after_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MediaItem>> {
+        Ok(self.gallery_after_page(chat, after_id, limit)?.0)
+    }
+
+    /// Like [`Self::gallery_after`], also reporting whether the archive holds
+    /// at least one more newer album item beyond this page.
+    pub(crate) fn gallery_after_page(
+        &self,
+        chat: &str,
+        after_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<MediaItem>, bool)> {
+        let Some((timestamp, rowid)) = self.gallery_anchor(chat, after_id)? else {
+            return Ok((Vec::new(), false));
+        };
+        self.gallery_query(
+            "SELECT id, timestamp, content, thumbnail, sender, sender_name FROM messages
+             WHERE chat = ?1 AND json_valid(content)
+             AND json_extract(content, '$.kind') IN ('image', 'video', 'interactive')
+             AND (timestamp > ?2 OR (timestamp = ?2 AND rowid > ?3))
+             ORDER BY timestamp ASC, rowid ASC",
+            params![chat, timestamp, rowid],
+            limit,
+            false,
+        )
+    }
+
+    /// Runs one album query and maps its rows, in the order the query asks for,
+    /// returning the items and whether at least one more displayable item
+    /// remained beyond `limit`.
     ///
     /// The path each row records is checked here, once: an attachment that was
     /// deleted or moved is reported as missing, so the item offers Download
@@ -2980,7 +3056,7 @@ impl Archive {
         parameters: impl rusqlite::Params,
         limit: usize,
         newest_first: bool,
-    ) -> Result<Vec<MediaItem>> {
+    ) -> Result<(Vec<MediaItem>, bool)> {
         let mut statement = self.connection.prepare(sql)?;
         let rows = statement.query_map(parameters, |row| {
             let id: String = row.get(0)?;
@@ -2992,10 +3068,8 @@ impl Archive {
             Ok((id, timestamp, raw, thumbnail, sender, sender_name))
         })?;
         let mut list = Vec::new();
+        let mut has_more = false;
         for row in rows {
-            if list.len() >= limit {
-                break;
-            }
             let (id, timestamp, raw, thumbnail, sender, sender_name) = row?;
             let content: Content = serde_json::from_str(&raw).unwrap_or(Content::Unsupported {
                 what: "unreadable".into(),
@@ -3009,6 +3083,13 @@ impl Archive {
                 &sender,
                 sender_name.as_deref(),
             );
+            if items.is_empty() {
+                continue;
+            }
+            if list.len() >= limit {
+                has_more = true;
+                break;
+            }
             // A carousel's cards stay in their own order once the page is
             // turned back round.
             if newest_first {
@@ -3019,7 +3100,7 @@ impl Archive {
             // opened on one of its cards without that card in the album.
             list.extend(items);
         }
-        Ok(list)
+        Ok((list, has_more))
     }
 
     /// Attachment paths of one chat.
@@ -8748,6 +8829,142 @@ mod media_path_tests {
             .expect("album");
         assert_eq!(fallback.len(), 3);
         assert_eq!(fallback.last().unwrap().id, "p9", "the newest page");
+    }
+
+    #[test]
+    fn gallery_before_and_after_page_strictly_beyond_anchor_with_carousels() {
+        let root = tempfile::tempdir().unwrap();
+        let file = |name: &str| {
+            let path = root.path().join(name);
+            std::fs::write(&path, b"picture").unwrap();
+            path
+        };
+        let image = |path: Option<std::path::PathBuf>| Media {
+            album: None,
+            mime: "image/jpeg".into(),
+            size: 10,
+            width: None,
+            height: None,
+            path,
+            hd: false,
+            state: MediaState::Idle,
+        };
+
+        let archive = Archive::in_memory().expect("opens");
+        archive.ensure_chat("a@s.whatsapp.net", "A").expect("chat");
+        for n in 0..4 {
+            let mut row = picture(&format!("p{n}"));
+            row.timestamp = n;
+            archive.insert_message(&row, None).expect("inserted");
+        }
+        // A carousel message at timestamp 4 with header + 2 downloaded cards.
+        let mut card = picture("card");
+        card.timestamp = 4;
+        card.content = Content::Interactive {
+            text: String::new(),
+            card: Some(Box::new(crate::model::InteractiveCard {
+                image: Some(image(Some(file("header.jpg")))),
+                carousel: vec![
+                    crate::model::InteractiveCard {
+                        image: Some(image(Some(file("c0.jpg")))),
+                        ..Default::default()
+                    },
+                    crate::model::InteractiveCard {
+                        image: Some(image(Some(file("c1.jpg")))),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })),
+        };
+        archive.insert_message(&card, None).expect("inserted");
+        for n in 5..9 {
+            let mut row = picture(&format!("p{n}"));
+            row.timestamp = n;
+            archive.insert_message(&row, None).expect("inserted");
+        }
+
+        // Stepping strictly before p6 with limit 3 yields p5 + all 3 carousel
+        // cards of `card` together (in oldest-first order, carousel cards in
+        // card order), and reports has_more == true because p0..p3 remain.
+        let (before, has_more) = archive
+            .gallery_before_page("a@s.whatsapp.net", "p6", 3)
+            .expect("before");
+        let items: Vec<_> = before
+            .iter()
+            .map(|item| (item.id.as_str(), item.card))
+            .collect();
+        assert_eq!(
+            items,
+            [
+                ("card", None),
+                ("card", Some(0)),
+                ("card", Some(1)),
+                ("p5", None),
+            ],
+            "anchor p6 is excluded and carousel cards stay together in order"
+        );
+        assert!(has_more);
+
+        // Next page strictly before `card` excludes all cards of `card`.
+        let (older, has_more) = archive
+            .gallery_before_page("a@s.whatsapp.net", "card", 10)
+            .expect("older");
+        let older_ids: Vec<&str> = older.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(older_ids, ["p0", "p1", "p2", "p3"]);
+        assert!(!has_more);
+
+        // Nothing exists strictly before the oldest item.
+        assert!(
+            archive
+                .gallery_before("a@s.whatsapp.net", "p0", 10)
+                .expect("empty")
+                .is_empty()
+        );
+
+        // Stepping strictly after p3 yields `card` (all 3 cards kept together)
+        // when limit is 2, with has_more == true because p5..p8 remain.
+        let (after, has_more) = archive
+            .gallery_after_page("a@s.whatsapp.net", "p3", 2)
+            .expect("after");
+        let after_items: Vec<_> = after
+            .iter()
+            .map(|item| (item.id.as_str(), item.card))
+            .collect();
+        assert_eq!(
+            after_items,
+            [("card", None), ("card", Some(0)), ("card", Some(1))],
+            "anchor p3 is excluded and carousel cards stay together"
+        );
+        assert!(has_more);
+
+        // Next page strictly after `card` excludes all cards of `card`.
+        let (newer, has_more) = archive
+            .gallery_after_page("a@s.whatsapp.net", "card", 10)
+            .expect("newer");
+        let newer_ids: Vec<&str> = newer.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(newer_ids, ["p5", "p6", "p7", "p8"]);
+        assert!(!has_more);
+
+        // Nothing exists strictly after the newest item, or for unknown anchors.
+        assert!(
+            archive
+                .gallery_after("a@s.whatsapp.net", "p8", 10)
+                .expect("empty")
+                .is_empty()
+        );
+        assert!(
+            archive
+                .gallery_before("a@s.whatsapp.net", "missing", 10)
+                .expect("missing")
+                .is_empty()
+        );
+        assert!(
+            archive
+                .gallery_after("a@s.whatsapp.net", "missing", 10)
+                .expect("missing")
+                .is_empty()
+        );
     }
 
     #[test]
