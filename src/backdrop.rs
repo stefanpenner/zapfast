@@ -66,6 +66,7 @@ mod platform {
 
     pub fn apply(frame: &eframe::Frame, palette: &crate::theme::Palette, wanted: bool) -> bool {
         crate::macos::vibrancy(frame, palette, wanted);
+        crate::macos_hdr::update_window(frame);
         wanted
     }
 }

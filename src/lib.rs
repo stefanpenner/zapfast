@@ -36,6 +36,8 @@ pub mod ime;
 pub mod lottie;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod macos_hdr;
+pub mod macos_native;
 #[cfg(target_os = "macos")]
 pub mod macos_photo;
 #[cfg(target_os = "macos")]

@@ -224,10 +224,12 @@ fn swipe_navigation(
         state.accum += delta;
         state.last_event = now;
         if state.accum <= -SWIPE_THRESHOLD {
+            crate::macos_native::haptic_alignment();
             actions.push(Action::ViewerStep(1));
             state.accum = 0.0;
             state.cooldown_until = now + SWIPE_COOLDOWN;
         } else if state.accum >= SWIPE_THRESHOLD {
+            crate::macos_native::haptic_alignment();
             actions.push(Action::ViewerStep(-1));
             state.accum = 0.0;
             state.cooldown_until = now + SWIPE_COOLDOWN;
@@ -252,6 +254,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     // two strings, and it is moved the same way so the drawing functions can
     // borrow it mutably while `app` is borrowed too.
     let Some(mut preview) = app.image_preview.take() else {
+        crate::macos_hdr::clear_cache();
         // Nothing on screen: the strip centres on the current item again the
         // next time the viewer opens, whatever it was left on.
         ctx.data_mut(|data| {
@@ -1430,15 +1433,21 @@ fn still(
                     canvas.max(size),
                     Layout::centered_and_justified(egui::Direction::TopDown),
                     |ui| {
-                        let (allocated, image_response) =
-                            ui.allocate_exact_size(size, egui::Sense::click());
+                        let image_sense = if cfg!(target_os = "macos") && preview.is_fit() {
+                            egui::Sense::click_and_drag()
+                        } else {
+                            egui::Sense::click()
+                        };
+                        let (allocated, image_response) = ui.allocate_exact_size(size, image_sense);
                         image_response.widget_info(|| egui::WidgetInfo::new(egui::Role::Image));
                         let photo_rect = if animating {
                             allocated
                         } else {
                             snap_preview_rect(allocated, preview, ppp)
                         };
-                        if ui.is_rect_visible(photo_rect) {
+                        if ui.is_rect_visible(photo_rect)
+                            && !crate::macos_hdr::paint_photo(ui, path, photo_rect)
+                        {
                             ui.painter().image(
                                 texture.id,
                                 photo_rect,
@@ -1446,17 +1455,47 @@ fn still(
                                 egui::Color32::WHITE,
                             );
                         }
+                        #[cfg(target_os = "macos")]
+                        if preview.is_fit() {
+                            let drag_id = image_response.id.with("viewer-drag-started");
+                            if !ui.input(|i| i.pointer.primary_down()) {
+                                ui.ctx().data_mut(|d| d.remove::<bool>(drag_id));
+                            } else if image_response.dragged()
+                                && !ui
+                                    .ctx()
+                                    .data(|d| d.get_temp::<bool>(drag_id).unwrap_or(false))
+                                && ui.input(|i| {
+                                    i.pointer
+                                        .press_origin()
+                                        .zip(i.pointer.latest_pos())
+                                        .is_some_and(|(a, b)| a.distance(b) >= 10.0)
+                                })
+                            {
+                                ui.ctx().data_mut(|d| d.insert_temp(drag_id, true));
+                                crate::macos_native::begin_file_drag(path, photo_rect);
+                            }
+                        }
                         // The same three actions the header offers, on the
                         // picture itself: copy it, save it, or hand it to
                         // another app.
                         let copy_label = crate::i18n::gettext(app.locale, "Copy image");
                         let save_label = crate::i18n::gettext(app.locale, "Save as…");
                         let open_label = crate::i18n::gettext(app.locale, "Open in another app");
+                        let pointer_pos = ui.input(|input| input.pointer.interact_pos());
                         fastframe_ui::Menu::new().min_width(180.0).show_context(
                             &image_response,
                             |ui| {
                                 if crate::ui::menu::item(ui, Some(Icon::Copy), &copy_label) {
                                     app.actions.push(Action::CopyImage(path.to_owned()));
+                                }
+                                #[cfg(target_os = "macos")]
+                                if crate::ui::menu::item(
+                                    ui,
+                                    Some(Icon::FileText),
+                                    &crate::i18n::gettext(app.locale, "Copy text from image"),
+                                ) {
+                                    app.actions
+                                        .push(Action::RecognizeImageText(path.to_owned()));
                                 }
                                 if crate::ui::menu::item(ui, Some(Icon::Download), &save_label) {
                                     let name = path
@@ -1467,6 +1506,17 @@ fn still(
                                     app.actions.push(Action::SaveAttachmentAs {
                                         path: path.to_owned(),
                                         name,
+                                    });
+                                }
+                                #[cfg(target_os = "macos")]
+                                if crate::ui::menu::item(
+                                    ui,
+                                    Some(Icon::Forward),
+                                    &crate::i18n::gettext(app.locale, "Share…"),
+                                ) {
+                                    app.actions.push(Action::ShareFile {
+                                        path: path.to_owned(),
+                                        pos: pointer_pos,
                                     });
                                 }
                                 if crate::ui::menu::item(ui, Some(Icon::ExternalLink), &open_label)
@@ -1507,6 +1557,7 @@ fn still(
                         preview.set_zoom((preview.scale() * 2.0).min(4.0));
                     }
                 } else {
+                    crate::macos_native::haptic_alignment();
                     preview.fit();
                 }
                 let next_target = preview.scale();

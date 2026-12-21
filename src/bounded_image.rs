@@ -225,6 +225,10 @@ impl Request {
 /// ([`scaled_uri`]): `zapfast-scaled://<width>x<height>/<file URI>`.
 const SCALED: &str = "zapfast-scaled://";
 
+/// The scheme of a PDF first-page thumbnail rendered off the UI thread
+/// ([`pdf_thumb_uri`]): `zapfast-pdf://<max_edge>/<file URI>`.
+const PDF_THUMB: &str = "zapfast-pdf://";
+
 /// Scaled boxes round up to this many pixels a side, so a window resized by a
 /// few points reuses the texture it has.
 const SCALE_STEP: u32 = 64;
@@ -257,9 +261,24 @@ pub fn scaled_uri(path: &std::path::Path, size: egui::Vec2, pixels_per_point: f3
     format!("{SCALED}{}x{}/{file}", side(size.x), side(size.y))
 }
 
-/// The file URI an image URI reads: itself, or the file of a [`scaled_uri`].
+/// The URI of a downloaded PDF's first-page thumbnail rendered at up to
+/// `max_edge` pixels on its longest side (macOS CoreGraphics).
+pub fn pdf_thumb_uri(path: &std::path::Path, max_edge: u32) -> String {
+    let clamped = max_edge.clamp(64, 2048);
+    let step = clamped.div_ceil(SCALE_STEP) * SCALE_STEP;
+    format!("{PDF_THUMB}{step}/{}", crate::util::image_uri(path))
+}
+
+/// The file URI an image URI reads: itself, or the file of a [`scaled_uri`]
+/// or [`pdf_thumb_uri`].
 pub fn file_of(uri: &str) -> &str {
-    parse_scaled(uri).map_or(uri, |(_, file)| file)
+    if let Some((_, file)) = parse_scaled(uri) {
+        file
+    } else if let Some((_, file)) = parse_pdf_thumb(uri) {
+        file
+    } else {
+        uri
+    }
 }
 
 /// The box and the file URI of a [`scaled_uri`].
@@ -267,6 +286,12 @@ fn parse_scaled(uri: &str) -> Option<([u32; 2], &str)> {
     let (size, file) = uri.strip_prefix(SCALED)?.split_once('/')?;
     let (width, height) = size.split_once('x')?;
     Some(([width.parse().ok()?, height.parse().ok()?], file))
+}
+
+/// The max edge and file URI of a [`pdf_thumb_uri`].
+fn parse_pdf_thumb(uri: &str) -> Option<(u32, &str)> {
+    let (edge, file) = uri.strip_prefix(PDF_THUMB)?.split_once('/')?;
+    Some((edge.parse().ok()?, file))
 }
 
 /// Installs egui_extras' loaders, the bounded loader on top of them, and a
@@ -827,6 +852,35 @@ impl ImageLoader for BoundedImageLoader {
 
         if let Some(result) = self.work.answer(uri) {
             return result;
+        }
+
+        if let Some((max_edge, file_uri)) = parse_pdf_thumb(uri) {
+            let Some(raw_path) = file_uri.strip_prefix("file://") else {
+                return Err(LoadError::Loading("invalid PDF URI".to_owned()));
+            };
+            let path = std::path::PathBuf::from(raw_path);
+            let limit = max_edge.min(texture_side(ctx));
+            let request = self.work.begin(ctx, uri);
+            let sized_ctx = ctx.clone();
+            let sized_uri = uri.to_owned();
+            decode_later(Box::new(move |_scratch| {
+                let result = crate::macos_native::render_pdf_first_page(&path, limit)
+                    .map(|thumb| {
+                        let image = ColorImage::from_rgba_premultiplied(
+                            [thumb.width as usize, thumb.height as usize],
+                            &thumb.rgba,
+                        );
+                        crate::image_cache::sized(
+                            &sized_ctx,
+                            &sized_uri,
+                            std::mem::size_of_val(image.pixels()),
+                        );
+                        image
+                    })
+                    .ok_or_else(|| "PDF preview unavailable".to_owned());
+                request.finish(result);
+            }));
+            return Ok(ImagePoll::Pending { size: None });
         }
 
         let (cover, file) = match parse_scaled(uri) {
@@ -1884,5 +1938,21 @@ mod tests {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("all decoder threads should make progress in parallel");
         }
+    }
+
+    #[test]
+    fn pdf_thumb_uri_rounds_and_resolves_base_file_uri() {
+        let path = std::path::Path::new("/tmp/spec.pdf");
+        let uri = pdf_thumb_uri(path, 300);
+        assert!(uri.starts_with(PDF_THUMB));
+        let (edge, file) = parse_pdf_thumb(&uri).expect("parses pdf thumb uri");
+        assert_eq!(edge, 320); // rounded up to SCALE_STEP (64)
+        assert_eq!(file, crate::util::image_uri(path));
+        assert_eq!(file_of(&uri), crate::util::image_uri(path));
+        assert_eq!(parse_pdf_thumb(&pdf_thumb_uri(path, 0)).unwrap().0, 64);
+        assert_eq!(
+            parse_pdf_thumb(&pdf_thumb_uri(path, 99_999)).unwrap().0,
+            2048
+        );
     }
 }
