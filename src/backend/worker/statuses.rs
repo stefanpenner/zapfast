@@ -115,21 +115,17 @@ struct PreparedStatusImage {
     reoriented: bool,
 }
 
-/// Decodes a status picture with its EXIF orientation applied and prepares
-/// the upright JPEG and thumbnail WhatsApp expects on the wire. Unrotated
-/// JPEGs keep their original bytes untouched.
-fn prepare_status_image_bytes(data: Vec<u8>) -> Result<PreparedStatusImage, String> {
-    let is_jpeg = image::guess_format(&data).ok() == Some(image::ImageFormat::Jpeg);
-    let (picture, orientation) = crate::bounded_image::decode_oriented(&data)?;
+/// Decodes a status picture from `path` with its EXIF orientation applied and
+/// prepares the upright JPEG and thumbnail WhatsApp expects on the wire.
+/// Always re-encodes through `encode_jpeg` so EXIF/GPS metadata is stripped
+/// before upload.
+fn prepare_status_image(path: &Path) -> Result<PreparedStatusImage, String> {
+    let (picture, orientation) = crate::bounded_image::decode_oriented_file(path)?;
     let reoriented = orientation != image::metadata::Orientation::NoTransforms;
     let thumbnail = encode_jpeg(&picture.thumbnail(320, 320), 70)?;
-    // The wire declares image/jpeg, so the upload is a JPEG whatever the
-    // picked file was; unrotated JPEGs keep their original bytes.
-    let jpeg = if is_jpeg && !reoriented {
-        data
-    } else {
-        encode_jpeg(&picture, 90)?
-    };
+    // The wire declares image/jpeg, so the upload is always re-encoded as JPEG
+    // whatever the picked file was, stripping EXIF/GPS metadata as well.
+    let jpeg = encode_jpeg(&picture, 90)?;
     Ok(PreparedStatusImage {
         jpeg,
         thumbnail,
@@ -493,16 +489,14 @@ impl Worker {
         let me = self.me();
         tokio::spawn(async move {
             let send = async {
-                let data = tokio::fs::read(&path)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                let source = path.clone();
                 let PreparedStatusImage {
                     jpeg,
                     thumbnail,
                     width,
                     height,
                     reoriented,
-                } = tokio::task::spawn_blocking(move || prepare_status_image_bytes(data))
+                } = tokio::task::spawn_blocking(move || prepare_status_image(&source))
                     .await
                     .map_err(|error| error.to_string())??;
                 let local_jpeg = reoriented.then(|| jpeg.clone());
@@ -776,7 +770,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_image_preparation_applies_exif_orientation_and_rejects_bad_inputs() {
-        use image::ImageEncoder as _;
+        use image::{ImageDecoder as _, ImageEncoder as _};
 
         // 32x16 wide image: left half red, right half blue.
         let raw_img = image::RgbImage::from_fn(32, 16, |x, _| {
@@ -792,28 +786,94 @@ mod tests {
                 0, 0,
             ]
         };
-        let make_exif_jpeg = |tag: u8| {
+        // Little-endian TIFF with Orientation = `tag` plus a GPS Info IFD
+        // carrying a recognizable payload so stripping can be verified.
+        let exif_with_gps_bytes = |tag: u8| {
+            let mut tiff = vec![
+                // TIFF header ("II", 42, IFD0 offset = 8)
+                0x49, 0x49, 42, 0, 8, 0, 0, 0, // IFD0: 2 entries
+                2, 0, // Orientation (0x0112), SHORT (3), count 1, value = tag
+                0x12, 0x01, 3, 0, 1, 0, 0, 0, tag, 0, 0, 0,
+                // GPSInfoIFDPointer (0x8825), LONG (4), count 1, offset = 38
+                0x25, 0x88, 4, 0, 1, 0, 0, 0, 38, 0, 0, 0, // Next IFD = 0
+                0, 0, 0, 0, // GPS IFD at offset 38: 2 entries
+                2, 0, // GPSLatitudeRef (0x0001), ASCII (2), count 2, value = "N\0"
+                0x01, 0x00, 2, 0, 2, 0, 0, 0, b'N', 0, 0, 0,
+                // GPSProcessingMethod (0x001B), UNDEFINED (7), count 15, offset = 68
+                0x1b, 0x00, 7, 0, 15, 0, 0, 0, 68, 0, 0, 0, // Next IFD = 0
+                0, 0, 0, 0,
+            ];
+            tiff.extend_from_slice(b"GPS-SECRET-LOC\0");
+            tiff
+        };
+        let make_exif_jpeg = |exif: Vec<u8>| {
             let mut jpeg = Vec::new();
             let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95);
             encoder
-                .set_exif_metadata(exif_bytes(tag))
+                .set_exif_metadata(exif)
                 .expect("sets EXIF orientation");
             encoder.encode_image(&raw_img).expect("encodes JPEG");
             jpeg
+        };
+        let has_exif_metadata = |bytes: &[u8]| {
+            image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .expect("guesses format")
+                .into_decoder()
+                .expect("opens decoder")
+                .exif_metadata()
+                .expect("reads exif")
+                .is_some()
         };
 
         let dir = tempfile::tempdir().expect("tempdir");
         let cache = dir.path().join("cache");
 
-        // Orientation 1 (identity): JPEG bytes pass through untouched and the
-        // local status entry keeps the original picked path.
-        let orient1 = make_exif_jpeg(1);
+        // Orientation 1 (identity) with EXIF/GPS APP1 bytes: status upload is
+        // always re-encoded to strip EXIF/GPS metadata while the local status
+        // entry keeps the original picked path.
+        let orient1 = make_exif_jpeg(exif_with_gps_bytes(1));
+        assert!(has_exif_metadata(&orient1));
+        assert!(orient1.windows(6).any(|window| window == b"Exif\0\0"));
+        assert!(
+            orient1
+                .windows(14)
+                .any(|window| window == b"GPS-SECRET-LOC")
+        );
         let original1 = dir.path().join("upright.jpg");
         std::fs::write(&original1, &orient1).expect("writes orient 1");
-        let prepared1 = prepare_status_image_bytes(orient1.clone()).expect("prepares orient 1");
+        let prepared1 = prepare_status_image(&original1).expect("prepares orient 1");
         assert!(!prepared1.reoriented);
-        assert_eq!(prepared1.jpeg, orient1);
         assert_eq!((prepared1.width, prepared1.height), (32, 16));
+        assert_eq!(&prepared1.jpeg[..2], &[0xff, 0xd8]);
+        assert!(!has_exif_metadata(&prepared1.jpeg));
+        assert!(
+            !prepared1
+                .jpeg
+                .windows(6)
+                .any(|window| window == b"Exif\0\0"),
+            "status JPEG upload must strip EXIF APP1 bytes"
+        );
+        assert!(
+            !prepared1
+                .jpeg
+                .windows(14)
+                .any(|window| window == b"GPS-SECRET-LOC"),
+            "status JPEG upload must strip GPS metadata"
+        );
+        assert!(!has_exif_metadata(&prepared1.thumbnail));
+        assert!(
+            !prepared1
+                .thumbnail
+                .windows(6)
+                .any(|window| window == b"Exif\0\0")
+        );
+        let decoded1 = image::load_from_memory(&prepared1.jpeg)
+            .expect("decodes re-encoded orient 1")
+            .to_rgb8();
+        assert_eq!(decoded1.dimensions(), (32, 16));
+        assert!(decoded1.get_pixel(4, 8)[0] > 180 && decoded1.get_pixel(4, 8)[2] < 80);
+        assert!(decoded1.get_pixel(28, 8)[2] > 180 && decoded1.get_pixel(28, 8)[0] < 80);
         let thumb1 = image::load_from_memory(&prepared1.thumbnail).expect("decodes thumb 1");
         assert!(thumb1.width() > thumb1.height());
         let (local1, size1) =
@@ -828,11 +888,12 @@ mod tests {
 
         // Orientation 6 (90° CW): 32x16 -> 16x32, red on top, blue on bottom.
         // The local status copy is cached as the upright JPEG.
-        let orient6 = make_exif_jpeg(6);
+        let orient6 = make_exif_jpeg(exif_bytes(6));
         let original6 = dir.path().join("rotated.jpg");
         std::fs::write(&original6, &orient6).expect("writes orient 6");
-        let prepared6 = prepare_status_image_bytes(orient6).expect("prepares orient 6");
+        let prepared6 = prepare_status_image(&original6).expect("prepares orient 6");
         assert!(prepared6.reoriented);
+        assert!(!has_exif_metadata(&prepared6.jpeg));
         assert_eq!((prepared6.width, prepared6.height), (16, 32));
         let decoded6 = image::load_from_memory(&prepared6.jpeg)
             .expect("decodes baked orient 6")
@@ -874,13 +935,18 @@ mod tests {
         png_encoder
             .write_image(&raw_img, 32, 16, image::ExtendedColorType::Rgb8)
             .expect("encodes PNG");
-        let prepared_png = prepare_status_image_bytes(png_bytes).expect("prepares oriented PNG");
+        let png_path = dir.path().join("rotated.png");
+        std::fs::write(&png_path, &png_bytes).expect("writes orient 6 PNG");
+        let prepared_png = prepare_status_image(&png_path).expect("prepares oriented PNG");
         assert!(prepared_png.reoriented);
+        assert!(!has_exif_metadata(&prepared_png.jpeg));
         assert_eq!((prepared_png.width, prepared_png.height), (16, 32));
         assert_eq!(&prepared_png.jpeg[..2], &[0xff, 0xd8]);
 
         // Decode errors: corrupt bytes and oversized pixel bombs both fail cleanly.
-        assert!(prepare_status_image_bytes(b"not an image".to_vec()).is_err());
+        let bad_path = dir.path().join("bad.jpg");
+        std::fs::write(&bad_path, b"not an image").expect("writes bad image");
+        assert!(prepare_status_image(&bad_path).is_err());
 
         let mut bomb = Vec::new();
         let tiny = image::RgbaImage::new(8, 8);
@@ -898,6 +964,8 @@ mod tests {
             }
         }
         bomb[29..33].copy_from_slice(&(!crc).to_be_bytes());
-        assert!(prepare_status_image_bytes(bomb).is_err());
+        let bomb_path = dir.path().join("bomb.png");
+        std::fs::write(&bomb_path, &bomb).expect("writes pixel bomb");
+        assert!(prepare_status_image(&bomb_path).is_err());
     }
 }

@@ -317,8 +317,10 @@ ZapFast keeps this choice until you switch it off, send, or clear the draft.
 Pictures sent this way become photos, which WhatsApp shows inline but
 compresses: transparency and the file's metadata are lost. ZapFast applies EXIF
 orientation when editing, setting wallpapers, or sending photos (including
-status posts, stickers, and profile pictures): unrotated JPEGs pass through
-unchanged, while rotated images are re-encoded upright. To send a picture as
+status posts, stickers, and profile pictures). For chat photos, unrotated JPEGs
+pass through unchanged while rotated or non-JPEG images are re-encoded upright;
+status posts, edited pictures, profile pictures, and stickers always re-encode
+upright and strip metadata. To send a picture as
 it is, choose **Send as document** in the plus menu beside the message field
 instead. The files you select there go as documents with their own name and
 bytes, pictures included, and show as files in the review area until you send
