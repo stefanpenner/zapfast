@@ -29,6 +29,7 @@ pub(crate) mod overlay;
 pub mod pane;
 pub mod picker;
 pub mod polls;
+pub mod quick_switcher;
 pub mod rail;
 pub mod settings;
 pub mod update;
@@ -67,6 +68,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let main_navigation = app.is_linked()
         && app.chat_view()
         && app.dialog.is_none()
+        && !app.quick_switcher.open
         && !app.show_update
         && app.picker.is_none()
         && app.reaction_target.is_none()
@@ -129,6 +131,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     call::show(app, ctx);
     image_editor::show(app, ctx);
     viewfinder::show(app, ctx);
+    quick_switcher::show(app, ctx);
     overlay::finish(ctx);
     drop_target(app, ctx);
     toasts(app, ctx);

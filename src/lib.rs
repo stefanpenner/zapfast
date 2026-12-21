@@ -56,6 +56,7 @@ pub mod photo_color;
 pub mod privacy;
 pub mod proxy;
 pub mod qr;
+pub mod quick_switcher;
 pub mod safety;
 pub mod settings;
 pub mod single_instance;
