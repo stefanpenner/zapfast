@@ -295,6 +295,15 @@ struct BoundedImageLoader {
     work: Work,
 }
 
+/// Priority lane for [`Decoders`]: tiny archive thumbnails jump ahead of
+/// full-resolution photo decodes so galleries and chat lists never stall behind
+/// 12 MP decodes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodePriority {
+    Fast,
+    Normal,
+}
+
 impl BoundedImageLoader {
     const ID: &'static str = concat!(module_path!(), "::BoundedImageLoader");
 
@@ -311,13 +320,21 @@ impl BoundedImageLoader {
         let request = self.work.begin(ctx, uri);
         let ctx = ctx.clone();
         let uri = uri.to_owned();
-        decode_later(Box::new(move |scratch| {
-            let result = decode_into(&bytes, bound, cover, side, scratch);
-            if let Ok(image) = &result {
-                crate::image_cache::sized(&ctx, &uri, std::mem::size_of_val(image.pixels()));
-            }
-            request.finish(result);
-        }));
+        let priority = if bound.max_side <= THUMBNAIL.max_side {
+            DecodePriority::Fast
+        } else {
+            DecodePriority::Normal
+        };
+        decode_later_with_priority(
+            priority,
+            Box::new(move |scratch| {
+                let result = decode_into(&bytes, bound, cover, side, scratch);
+                if let Ok(image) = &result {
+                    crate::image_cache::sized(&ctx, &uri, std::mem::size_of_val(image.pixels()));
+                }
+                request.finish(result);
+            }),
+        );
     }
 }
 
@@ -347,9 +364,15 @@ const SCRATCH_KEPT: usize = 4096 * 3072 * 4;
 /// trim, which locks every heap, never lands among the frames of a scroll.
 const QUIET: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The decoder threads and their queue.
+struct QueueState {
+    fast: std::collections::VecDeque<Job>,
+    normal: std::collections::VecDeque<Job>,
+    closed: bool,
+}
+
+/// The decoder threads and their two-lane priority queue.
 struct Decoders {
-    queue: Mutex<std::sync::mpsc::Sender<Job>>,
+    queue: (Mutex<QueueState>, std::sync::Condvar),
     /// Pictures waiting for a decoder.
     queued: AtomicUsize,
     /// Decoders working on a picture.
@@ -365,12 +388,26 @@ struct Decoders {
     trims: AtomicUsize,
 }
 
+impl Drop for Decoders {
+    fn drop(&mut self) {
+        let (lock, ready) = &self.queue;
+        let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+        state.closed = true;
+        ready.notify_all();
+    }
+}
+
 impl Decoders {
     fn start(quiet: std::time::Duration) -> Arc<Self> {
-        let (send, receive) = std::sync::mpsc::channel::<Job>();
-        let receive = Arc::new(Mutex::new(receive));
         let decoders = Arc::new(Self {
-            queue: Mutex::new(send),
+            queue: (
+                Mutex::new(QueueState {
+                    fast: std::collections::VecDeque::new(),
+                    normal: std::collections::VecDeque::new(),
+                    closed: false,
+                }),
+                std::sync::Condvar::new(),
+            ),
             queued: AtomicUsize::new(0),
             busy: AtomicUsize::new(0),
             arrivals: AtomicUsize::new(0),
@@ -380,9 +417,8 @@ impl Decoders {
             trims: AtomicUsize::new(0),
         });
         for index in 0..decoder_threads() {
-            let receive = Arc::clone(&receive);
             // Workers hold the pool weakly, so a test's pool ends with it.
-            let decoders = Arc::downgrade(&decoders);
+            let weak = Arc::downgrade(&decoders);
             std::thread::Builder::new()
                 .name(format!("zapfast::bounded_image::decoder-{index}"))
                 .spawn(move || {
@@ -390,21 +426,33 @@ impl Decoders {
                     crate::macos_photo::set_decoder_qos();
                     let mut scratch = Vec::new();
                     loop {
-                        let job = receive
-                            .lock()
-                            .unwrap_or_else(|poison| poison.into_inner())
-                            .recv();
-                        let Ok(job) = job else { return };
-                        let Some(decoders) = decoders.upgrade() else {
+                        let Some(decoders) = weak.upgrade() else {
                             return;
                         };
+                        let job = {
+                            let (lock, ready) = &decoders.queue;
+                            let mut state =
+                                lock.lock().unwrap_or_else(|poison| poison.into_inner());
+                            loop {
+                                if let Some(job) =
+                                    state.fast.pop_front().or_else(|| state.normal.pop_front())
+                                {
+                                    break Some(job);
+                                }
+                                if state.closed || Arc::strong_count(&decoders) <= 1 {
+                                    break None;
+                                }
+                                state = ready
+                                    .wait(state)
+                                    .unwrap_or_else(|poison| poison.into_inner());
+                            }
+                        };
+                        let Some(job) = job else { return };
                         decoders.busy.fetch_add(1, Ordering::AcqRel);
                         decoders.queued.fetch_sub(1, Ordering::AcqRel);
                         job(&mut scratch);
                         // Once no picture is left for it, nothing holds a
-                        // photo's pixels until the next one. (The other
-                        // worker waits for a picture holding the queue's
-                        // lock, so the queue itself cannot be asked.)
+                        // photo's pixels until the next one.
                         if decoders.queued.load(Ordering::Acquire) == 0
                             || scratch.capacity() > SCRATCH_KEPT
                         {
@@ -453,14 +501,23 @@ impl Decoders {
         crate::macos_photo::trim_heap();
     }
 
+    #[cfg(test)]
     fn push(&self, job: Job) {
+        self.push_with_priority(DecodePriority::Normal, job);
+    }
+
+    fn push_with_priority(&self, priority: DecodePriority, job: Job) {
         self.queued.fetch_add(1, Ordering::AcqRel);
         self.arrivals.fetch_add(1, Ordering::AcqRel);
-        let _ = self
-            .queue
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .send(job);
+        {
+            let (lock, ready) = &self.queue;
+            let mut state = lock.lock().unwrap_or_else(|poison| poison.into_inner());
+            match priority {
+                DecodePriority::Fast => state.fast.push_back(job),
+                DecodePriority::Normal => state.normal.push_back(job),
+            }
+            ready.notify_one();
+        }
         let (lock, arrived) = &self.arrived;
         // Taken so a decoder about to wait cannot miss the wakeup.
         drop(lock.lock().unwrap_or_else(|poison| poison.into_inner()));
@@ -469,8 +526,14 @@ impl Decoders {
 }
 
 fn decode_later(job: Job) {
+    decode_later_with_priority(DecodePriority::Normal, job);
+}
+
+fn decode_later_with_priority(priority: DecodePriority, job: Job) {
     static DECODERS: std::sync::OnceLock<Arc<Decoders>> = std::sync::OnceLock::new();
-    DECODERS.get_or_init(|| Decoders::start(QUIET)).push(job);
+    DECODERS
+        .get_or_init(|| Decoders::start(QUIET))
+        .push_with_priority(priority, job);
 }
 
 /// [`decode_into`] with a scratch buffer of its own.
@@ -529,21 +592,42 @@ fn decode_into(
     texture_side: u32,
     scratch: &mut Vec<u8>,
 ) -> Result<ColorImage, String> {
-    // Only local `file://` HEIC/HEIF photos use Apple's ImageIO (which the
-    // `image` crate does not decode). Untrusted zero-click `bytes://`
-    // thumbnails and all JPEG/PNG/WebP photos stay on the memory-safe pure-Rust
-    // decoder + ICC/CICP linear-light resampling pipeline.
+    // Local `file://` HEIC/HEIF photos always use Apple's ImageIO (which the
+    // `image` crate does not decode). Local `file://` JPEGs requested at small
+    // gallery/avatar thumbnail sizes (`cover <= 384 px`) also use ImageIO's
+    // hardware DCT / EXIF thumbnail downscaler (~20-40x faster than decoding a
+    // full 12 MP JPEG in software). Untrusted zero-click `bytes://` thumbnails
+    // and full-size / bubble photos stay on the memory-safe pure-Rust pipeline.
     #[cfg(target_os = "macos")]
-    if bound.max_side > THUMBNAIL.max_side && crate::macos_photo::is_heic_bytes(bytes) {
-        return crate::macos_photo::decode_rgba8(
-            bytes,
-            bound.max_side,
-            bound.max_alloc,
-            cover,
-            texture_side,
-        )
-        .map(macos_decoded_to_color_image)
-        .ok_or_else(|| "could not decode HEIC image".to_owned());
+    if bound.max_side > THUMBNAIL.max_side {
+        let is_heic = crate::macos_photo::is_heic_bytes(bytes);
+        let is_small_jpeg_thumb = cover.is_some_and(|[w, h]| w.max(h) <= 384)
+            && bytes.len() >= 3
+            && bytes[0] == 0xFF
+            && bytes[1] == 0xD8
+            && bytes[2] == 0xFF;
+        if is_heic {
+            return crate::macos_photo::decode_rgba8(
+                bytes,
+                bound.max_side,
+                bound.max_alloc,
+                cover,
+                texture_side,
+            )
+            .map(macos_decoded_to_color_image)
+            .ok_or_else(|| "could not decode HEIC image".to_owned());
+        }
+        if is_small_jpeg_thumb
+            && let Some(decoded) = crate::macos_photo::decode_rgba8(
+                bytes,
+                bound.max_side,
+                bound.max_alloc,
+                cover,
+                texture_side,
+            )
+        {
+            return Ok(macos_decoded_to_color_image(decoded));
+        }
     }
 
     let (mut decoder, orientation) = open_decoder(std::io::Cursor::new(bytes), bound)?;
@@ -1671,6 +1755,72 @@ mod tests {
             "PQ SDR white should tone-map bright, got {:?}",
             decoded.pixels()[0]
         );
+    }
+
+    #[test]
+    fn fast_lane_thumbnails_preempt_normal_decode_queue() {
+        let decoders = Decoders::start(Duration::from_secs(60));
+        let (block_tx, block_rx) = std::sync::mpsc::channel::<()>();
+        let block_rx = Arc::new(Mutex::new(block_rx));
+        let threads = decoder_threads();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        // Occupy every worker thread so subsequent jobs sit in the queue.
+        for _ in 0..threads {
+            let rx = Arc::clone(&block_rx);
+            let started = started_tx.clone();
+            decoders.push(Box::new(move |_| {
+                let _ = started.send(());
+                let _ = rx.lock().unwrap().recv();
+            }));
+        }
+        for _ in 0..threads {
+            started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let o1 = Arc::clone(&order);
+        let d1 = done_tx.clone();
+        decoders.push_with_priority(
+            DecodePriority::Normal,
+            Box::new(move |_| {
+                o1.lock().unwrap().push("normal");
+                let _ = d1.send(());
+            }),
+        );
+        let o2 = Arc::clone(&order);
+        let d2 = done_tx.clone();
+        decoders.push_with_priority(
+            DecodePriority::Fast,
+            Box::new(move |_| {
+                o2.lock().unwrap().push("fast");
+                let _ = d2.send(());
+            }),
+        );
+
+        // Release one worker first so the queued fast job runs before normal.
+        block_tx.send(()).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        for _ in 1..threads {
+            let _ = block_tx.send(());
+        }
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(*order.lock().unwrap(), vec!["fast", "normal"]);
+    }
+
+    #[test]
+    fn small_jpeg_thumbnail_decodes_to_cover_box() {
+        let mut jpeg = Vec::new();
+        image::RgbImage::from_pixel(1600, 1200, image::Rgb([40, 140, 210]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let decoded = decode_bounded(&jpeg, PHOTO, Some([128, 128]), LARGE).unwrap();
+        assert_eq!(decoded.source_size(), egui::vec2(1600.0, 1200.0));
+        assert!(decoded.width() <= 200 && decoded.height() <= 200);
+        assert!(decoded.width() >= 128 && decoded.height() >= 128);
     }
 
     #[test]
