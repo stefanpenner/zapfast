@@ -483,6 +483,26 @@ fn decode_bounded(
 /// still covers that box, keeping its own size as the source size: decoded
 /// into `scratch`, which it leaves for the next picture, and scaled straight
 /// into the result.
+/// Opens a bounded decoder for `input`, enforcing `bound` on both dimensions
+/// and total decoded byte allocation before any pixel buffer is reserved, and
+/// reads its EXIF orientation.
+fn open_decoder<'a, R: std::io::BufRead + std::io::Seek + 'a>(
+    input: R,
+    bound: Bound,
+) -> Result<(impl ImageDecoder + 'a, image::metadata::Orientation), String> {
+    let mut reader = image::ImageReader::new(input)
+        .with_guessed_format()
+        .map_err(|err| err.to_string())?;
+    reader.limits(limits(bound));
+    let mut decoder = reader.into_decoder().map_err(|err| err.to_string())?;
+    let orientation = decoder.orientation().map_err(|err| err.to_string())?;
+    let mut lim = limits(bound);
+    lim.reserve(decoder.total_bytes())
+        .map_err(|err| err.to_string())?;
+    decoder.set_limits(lim).map_err(|err| err.to_string())?;
+    Ok((decoder, orientation))
+}
+
 fn decode_into(
     bytes: &[u8],
     bound: Bound,
@@ -490,17 +510,7 @@ fn decode_into(
     texture_side: u32,
     scratch: &mut Vec<u8>,
 ) -> Result<ColorImage, String> {
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|err| err.to_string())?;
-    reader.limits(limits(bound));
-    let mut decoder = reader.into_decoder().map_err(|err| err.to_string())?;
-    let orientation = decoder.orientation().map_err(|err| err.to_string())?;
-    let mut limits = limits(bound);
-    limits
-        .reserve(decoder.total_bytes())
-        .map_err(|err| err.to_string())?;
-    decoder.set_limits(limits).map_err(|err| err.to_string())?;
+    let (decoder, orientation) = open_decoder(std::io::Cursor::new(bytes), bound)?;
     let channels = match decoder.color_type() {
         image::ColorType::L8 => Some(1),
         image::ColorType::La8 => Some(2),
@@ -584,6 +594,58 @@ fn fit(image: &ColorImage, side: u32) -> ColorImage {
     .with_source_size(image.source_size())
 }
 
+/// Whether `orientation` swaps a picture's width and height.
+fn swaps_axes(orientation: image::metadata::Orientation) -> bool {
+    use image::metadata::Orientation;
+    matches!(
+        orientation,
+        Orientation::Rotate90
+            | Orientation::Rotate270
+            | Orientation::Rotate90FlipH
+            | Orientation::Rotate270FlipH
+    )
+}
+
+fn decode_oriented_reader<'a, R: std::io::BufRead + std::io::Seek + 'a>(
+    input: R,
+) -> Result<(image::DynamicImage, image::metadata::Orientation), String> {
+    let (decoder, orientation) = open_decoder(input, PHOTO)?;
+    let mut image = image::DynamicImage::from_decoder(decoder).map_err(|err| err.to_string())?;
+    image.apply_orientation(orientation);
+    Ok((image, orientation))
+}
+
+/// Reads a picture's EXIF-oriented dimensions within [`PHOTO`] limits without
+/// decoding its pixels.
+pub(crate) fn oriented_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let (decoder, orientation) = open_decoder(std::io::Cursor::new(bytes), PHOTO)?;
+    let (width, height) = decoder.dimensions();
+    Ok(if swaps_axes(orientation) {
+        (height, width)
+    } else {
+        (width, height)
+    })
+}
+
+/// Decodes a still picture from memory within [`PHOTO`] limits and applies its
+/// EXIF orientation, returning both the oriented image and the orientation
+/// applied.
+pub(crate) fn decode_oriented(
+    bytes: &[u8],
+) -> Result<(image::DynamicImage, image::metadata::Orientation), String> {
+    decode_oriented_reader(std::io::Cursor::new(bytes))
+}
+
+/// Streams and decodes a still picture from `path` within [`PHOTO`] limits and
+/// applies its EXIF orientation, returning both the oriented image and the
+/// orientation applied.
+pub(crate) fn decode_oriented_file(
+    path: &std::path::Path,
+) -> Result<(image::DynamicImage, image::metadata::Orientation), String> {
+    let file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    decode_oriented_reader(std::io::BufReader::new(file))
+}
+
 /// Scales decoded 8-bit pixels down to the smallest size that covers
 /// `cover` once oriented (never up), averaging each output pixel's area of
 /// the source with its alpha weighted, then orients the result. The source
@@ -595,15 +657,7 @@ fn scaled(
     [cover_width, cover_height]: [u32; 2],
     orientation: image::metadata::Orientation,
 ) -> ColorImage {
-    use image::metadata::Orientation;
-    let turned = matches!(
-        orientation,
-        Orientation::Rotate90
-            | Orientation::Rotate270
-            | Orientation::Rotate90FlipH
-            | Orientation::Rotate270FlipH
-    );
-    let (shown_width, shown_height) = if turned {
+    let (shown_width, shown_height) = if swaps_axes(orientation) {
         (height, width)
     } else {
         (width, height)
@@ -1463,5 +1517,101 @@ mod tests {
             matches!(result, Err(LoadError::Loading(_))),
             "the bounded loader answers for the bomb"
         );
+    }
+
+    #[test]
+    fn oriented_helpers_handle_all_eight_exif_orientations() {
+        use image::ImageEncoder as _;
+
+        const RED: image::Rgba<u8> = image::Rgba([255, 0, 0, 255]);
+        const GREEN: image::Rgba<u8> = image::Rgba([0, 255, 0, 255]);
+        const BLUE: image::Rgba<u8> = image::Rgba([0, 0, 255, 255]);
+        const YELLOW: image::Rgba<u8> = image::Rgba([255, 255, 0, 255]);
+
+        // 4x2 lossless PNG with four distinct corners:
+        // (0,0)=RED, (3,0)=GREEN, (0,1)=BLUE, (3,1)=YELLOW.
+        let mut source = image::RgbaImage::from_pixel(4, 2, image::Rgba([128, 128, 128, 255]));
+        source.put_pixel(0, 0, RED);
+        source.put_pixel(3, 0, GREEN);
+        source.put_pixel(0, 1, BLUE);
+        source.put_pixel(3, 1, YELLOW);
+
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            // (tag, expected dims, [top-left, top-right, bottom-left, bottom-right])
+            (1u8, (4, 2), [RED, GREEN, BLUE, YELLOW]),
+            (2, (4, 2), [GREEN, RED, YELLOW, BLUE]),
+            (3, (4, 2), [YELLOW, BLUE, GREEN, RED]),
+            (4, (4, 2), [BLUE, YELLOW, RED, GREEN]),
+            (5, (2, 4), [RED, BLUE, GREEN, YELLOW]),
+            (6, (2, 4), [BLUE, RED, YELLOW, GREEN]),
+            (7, (2, 4), [YELLOW, GREEN, BLUE, RED]),
+            (8, (2, 4), [GREEN, YELLOW, RED, BLUE]),
+        ];
+
+        for (tag, expected_dims, [tl, tr, bl, br]) in cases {
+            let mut png = Vec::new();
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+            encoder
+                .set_exif_metadata(vec![
+                    0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, tag, 0, 0, 0,
+                    0, 0, 0, 0,
+                ])
+                .expect("sets PNG eXIf orientation");
+            encoder
+                .write_image(&source, 4, 2, image::ExtendedColorType::Rgba8)
+                .expect("encodes PNG");
+
+            assert_eq!(
+                oriented_dimensions(&png).expect("reads dims"),
+                expected_dims,
+                "oriented_dimensions for tag {tag}"
+            );
+
+            let (decoded, orientation) = decode_oriented(&png).expect("decodes oriented");
+            assert_eq!(
+                orientation == image::metadata::Orientation::NoTransforms,
+                tag == 1
+            );
+            let rgba = decoded.into_rgba8();
+            let (w, h) = expected_dims;
+            assert_eq!(
+                rgba.dimensions(),
+                expected_dims,
+                "decoded dims for tag {tag}"
+            );
+            assert_eq!(
+                [
+                    *rgba.get_pixel(0, 0),
+                    *rgba.get_pixel(w - 1, 0),
+                    *rgba.get_pixel(0, h - 1),
+                    *rgba.get_pixel(w - 1, h - 1),
+                ],
+                [tl, tr, bl, br],
+                "corners for tag {tag}"
+            );
+
+            // Streaming file decode matches in-memory decode.
+            let path = dir.path().join(format!("orient-{tag}.png"));
+            std::fs::write(&path, &png).unwrap();
+            let (file_decoded, file_orientation) =
+                decode_oriented_file(&path).expect("decodes oriented file");
+            assert_eq!(file_orientation, orientation);
+            assert_eq!(file_decoded.into_rgba8().as_raw(), rgba.as_raw());
+        }
+    }
+
+    #[test]
+    fn oriented_helpers_reject_side_and_allocation_bombs() {
+        // Exceeds PHOTO.max_side (30,000 px).
+        let side_bomb = pixel_bomb_png(PHOTO.max_side + 1);
+        assert!(oriented_dimensions(&side_bomb).is_err());
+        assert!(decode_oriented(&side_bomb).is_err());
+
+        // Within PHOTO.max_side, but 25,000 x 25,000 x 4 bytes (2.5 GiB) exceeds
+        // PHOTO.max_alloc (512 MiB) and must be rejected before pixel decoding.
+        let alloc_bomb = pixel_bomb_png(25_000);
+        assert!(oriented_dimensions(&alloc_bomb).is_err());
+        assert!(decode_oriented(&alloc_bomb).is_err());
     }
 }
