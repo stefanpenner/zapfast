@@ -391,6 +391,7 @@ mod tests {
             width: None,
             height: None,
             path: None,
+            hd: false,
             state: MediaState::Idle,
             album: None,
         }

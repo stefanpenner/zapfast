@@ -7238,18 +7238,21 @@ fn picture_radius(palette: &Palette, message: &Message) -> f32 {
 /// around the time keeps a few points clear of the rounded corner.
 const OVER_PICTURE_INSET: Vec2 = vec2(10.0, 6.0);
 
-/// Paints the time and ticks over the bottom corner of a picture without a
-/// caption, in white on a soft dark scrim so they read on any picture.
-fn footer_over_picture(
-    ui: &mut egui::Ui,
+/// Minimum clearance between the bottom-left `HD` pill and the bottom-right
+/// timestamp pill on uncaptioned pictures.
+const HD_FOOTER_GAP: f32 = 8.0;
+
+fn footer_over_picture_parts(
+    ui: &egui::Ui,
     view: &View<'_>,
     message: &Message,
-    picture: Rect,
     starred: bool,
     pinned: bool,
-    actions: &mut Vec<Action>,
+) -> (
+    std::sync::Arc<egui::Galley>,
+    Option<std::sync::Arc<egui::Galley>>,
+    f32,
 ) {
-    let palette = &view.palette;
     let font = theme::regular(11.0);
     let time =
         ui.painter()
@@ -7268,6 +7271,81 @@ fn footer_over_picture(
         + failed.as_ref().map_or(0.0, |galley| galley.size().x + 6.0)
         + tick_width
         + marks;
+    (time, failed, width)
+}
+
+/// Paints a WhatsApp-style `HD` pill over the bottom-left corner of a
+/// downloaded HD photo, matching `footer_over_picture`'s inset, row height and
+/// dark scrim. Purely visual (never intercepts clicks) and skipped when the
+/// picture is too narrow to stay comfortably clear of the timestamp pill or
+/// opposite edge.
+fn hd_badge_over_picture(
+    ui: &egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    picture: Rect,
+    over_picture: bool,
+) -> Option<Rect> {
+    if !ui.is_rect_visible(picture) || picture.height() < 40.0 {
+        return None;
+    }
+    let label = ui
+        .painter()
+        .layout_no_wrap("HD".to_owned(), theme::semibold(10.5), Color32::WHITE);
+    let row = Rect::from_min_max(
+        pos2(
+            picture.left() + OVER_PICTURE_INSET.x,
+            picture.bottom() - OVER_PICTURE_INSET.y - 15.0,
+        ),
+        pos2(
+            picture.left() + OVER_PICTURE_INSET.x + label.size().x,
+            picture.bottom() - OVER_PICTURE_INSET.y,
+        ),
+    );
+    let scrim = row.expand2(vec2(6.0, 2.0)).intersect(picture);
+    let right_limit = if over_picture {
+        let starred = view.starred.is_some_and(|ids| ids.contains(&message.id));
+        let pinned = view.pins.is_some_and(|ids| ids.contains(&message.id));
+        let (_, _, footer_w) = footer_over_picture_parts(ui, view, message, starred, pinned);
+        let footer_scrim_left = picture.right() - OVER_PICTURE_INSET.x - footer_w - 6.0;
+        footer_scrim_left - HD_FOOTER_GAP
+    } else {
+        picture.right() - OVER_PICTURE_INSET.x
+    };
+    if scrim.right() > right_limit {
+        return None;
+    }
+    let radius = scrim.height() / 2.0;
+    ui.painter()
+        .rect_filled(scrim, radius, Color32::from_black_alpha(110));
+    ui.painter().rect_stroke(
+        scrim,
+        radius,
+        Stroke::new(1.0, Color32::from_white_alpha(90)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(row.left(), row.center().y - label.size().y / 2.0),
+        label,
+        Color32::WHITE,
+    );
+    Some(scrim)
+}
+
+/// Paints the time and ticks over the bottom corner of a picture without a
+/// caption, in white on a soft dark scrim so they read on any picture.
+fn footer_over_picture(
+    ui: &mut egui::Ui,
+    view: &View<'_>,
+    message: &Message,
+    picture: Rect,
+    starred: bool,
+    pinned: bool,
+    actions: &mut Vec<Action>,
+) {
+    let palette = &view.palette;
+    let (time, failed, width) = footer_over_picture_parts(ui, view, message, starred, pinned);
+    let tick_width = if message.from_me { 19.0 } else { 0.0 };
     let row = Rect::from_min_max(
         pos2(
             picture.right() - OVER_PICTURE_INSET.x - width,
@@ -9083,6 +9161,9 @@ fn content(
             if let Some(motion) = motion {
                 motion_clip(ui, view, message, motion, drawn, actions);
             }
+            if media.hd && media.path.is_some() {
+                hd_badge_over_picture(ui, view, message, drawn, caption.is_none());
+            }
             ui.ctx().data_mut(|data| {
                 data.insert_temp(bubble_id(&view.chat.id, &message.id).with("picture"), drawn);
             });
@@ -10015,6 +10096,9 @@ fn album_tile(
     } = &message.content
     {
         motion_clip(ui, view, message, motion, rect, actions);
+    }
+    if matches!(message.content, Content::Image { .. }) && media.hd && media.path.is_some() {
+        hd_badge_over_picture(ui, view, message, rect, not_sent(message));
     }
     theme::focus_outline(ui, response.id, rect, 5.0);
     // Each member keeps its own failure: the others stay usable, and a click
@@ -13384,6 +13468,7 @@ END:VCARD"
             height: h,
             album: None,
             path: None,
+            hd: false,
             state: MediaState::Idle,
         }
     }
@@ -14017,6 +14102,7 @@ END:VCARD"
                 height: Some(512),
                 album: None,
                 path: None,
+                hd: false,
                 state: MediaState::Idle,
             },
             animated: false,
@@ -14776,6 +14862,158 @@ END:VCARD"
     }
 
     #[test]
+    fn hd_badge_renders_only_on_downloaded_hd_photos_with_clearance() {
+        fn has_hd_label(shapes: &[egui::epaint::ClippedShape]) -> bool {
+            fn visit(shape: &egui::Shape) -> bool {
+                match shape {
+                    egui::Shape::Text(text) => text.galley.text() == "HD",
+                    egui::Shape::Vec(items) => items.iter().any(visit),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|clipped| visit(&clipped.shape))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let photo_path = dir.path().join("photo-hd.png");
+        image::RgbImage::from_pixel(240, 180, image::Rgb([40, 80, 120]))
+            .save(&photo_path)
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        egui_extras::install_image_loaders(&ctx);
+
+        // Wait briefly for the local PNG to decode into the texture cache.
+        let uri = crate::bounded_image::scaled_uri(
+            &photo_path,
+            vec2(PICTURE_WIDTH, PICTURE_HEIGHT),
+            ctx.pixels_per_point(),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match egui::Image::new(uri.clone())
+                .load_for_size(&ctx, vec2(PICTURE_WIDTH, PICTURE_HEIGHT))
+                .unwrap()
+            {
+                egui::load::TexturePoll::Ready { .. } => break,
+                egui::load::TexturePoll::Pending { .. } => {
+                    assert!(std::time::Instant::now() < deadline, "fixture did not load");
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+
+        with_still_view(|view| {
+            let make_photo = |id: &str, path: Option<PathBuf>, hd: bool| {
+                let mut msg = crate::archive::tests::message("1@s.whatsapp.net", id, 0, false);
+                msg.content = Content::Image {
+                    caption: None,
+                    motion: None,
+                    media: Media {
+                        mime: "image/png".into(),
+                        size: 100,
+                        width: Some(240),
+                        height: Some(180),
+                        album: None,
+                        path,
+                        hd,
+                        state: MediaState::Idle,
+                    },
+                };
+                msg
+            };
+
+            let render = |msg: &Message, click: Option<egui::Pos2>| {
+                let mut actions = Vec::new();
+                let mut drawn = None;
+                let mut events = Vec::new();
+                if let Some(pos) = click {
+                    events.push(egui::Event::PointerMoved(pos));
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(400.0, 300.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        drawn = content(ui, view, msg, 260.0, 48.0, &mut actions);
+                        if let Some(picture) = drawn {
+                            footer_over_picture(ui, view, msg, picture, false, false, &mut actions);
+                        }
+                    },
+                );
+                output.textures_delta.clear();
+                (output.shapes, drawn.expect("picture rect"), actions)
+            };
+
+            let hd_msg = make_photo("hd-1", Some(photo_path.clone()), true);
+            let (hd_shapes, picture_rect, _) = render(&hd_msg, None);
+            assert!(
+                has_hd_label(&hd_shapes),
+                "downloaded HD photo paints the HD pill"
+            );
+
+            // Clicking directly over the bottom-left HD pill still opens the photo viewer.
+            let badge_center = pos2(picture_rect.left() + 18.0, picture_rect.bottom() - 13.0);
+            let (_, _, actions) = render(&hd_msg, Some(badge_center));
+            assert!(
+                actions
+                    .iter()
+                    .any(|action| matches!(action, Action::PreviewImage { message, .. } if message == "hd-1")),
+                "HD pill must not swallow clicks on the photo: {actions:?}"
+            );
+
+            let std_msg = make_photo("std-1", Some(photo_path.clone()), false);
+            let (std_shapes, _, _) = render(&std_msg, None);
+            assert!(
+                !has_hd_label(&std_shapes),
+                "standard photo must not paint the HD pill"
+            );
+
+            let missing_msg = make_photo("missing-1", None, true);
+            let (missing_shapes, _, _) = render(&missing_msg, None);
+            assert!(
+                !has_hd_label(&missing_shapes),
+                "undownloaded photo must not paint the HD pill"
+            );
+
+            // A very narrow uncaptioned picture skips the HD pill so it cannot
+            // overlap the bottom-right timestamp pill.
+            let narrow = Rect::from_min_size(egui::Pos2::ZERO, vec2(85.0, 180.0));
+            let mut narrow_badge = None;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(400.0, 300.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    narrow_badge = hd_badge_over_picture(ui, view, &hd_msg, narrow, true);
+                },
+            );
+            output.textures_delta.clear();
+            assert_eq!(narrow_badge, None);
+            assert!(!has_hd_label(&output.shapes));
+        });
+    }
+
+    #[test]
     fn the_star_mark_tint_is_not_the_secondary() {
         let palette = Palette::dark();
         assert_ne!(FOOTER_STAR, palette.secondary);
@@ -15115,6 +15353,7 @@ mod reaction_tests {
                     width: None,
                     height: None,
                     path: None,
+                    hd: false,
                     state: crate::model::MediaState::Idle,
                 },
                 motion: None,
@@ -15203,6 +15442,7 @@ mod reaction_tests {
                     width: None,
                     height: None,
                     path: None,
+                    hd: false,
                     state: crate::model::MediaState::Idle,
                 },
                 motion: None,
@@ -15349,6 +15589,7 @@ mod reaction_tests {
             height: None,
             album: None,
             path,
+            hd: false,
             state,
         };
         let row = |content: Content| {

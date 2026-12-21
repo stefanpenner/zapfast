@@ -1265,6 +1265,8 @@ pub struct MediaItem {
     pub card: Option<usize>,
     pub timestamp: i64,
     pub video: bool,
+    /// Whether `path` holds WhatsApp's HD copy.
+    pub hd: bool,
     /// `None` until the attachment is downloaded.
     pub path: Option<std::path::PathBuf>,
     /// The stored thumbnail, drawn instead of decoding the file.
@@ -1295,11 +1297,12 @@ impl MediaItem {
         sender: &str,
         sender_name: Option<&str>,
     ) -> Vec<MediaItem> {
-        let item = |card, video, path, thumbnail: Option<&[u8]>| MediaItem {
+        let item = |card, video, hd, path, thumbnail: Option<&[u8]>| MediaItem {
             id: id.to_owned(),
             card,
             timestamp,
             video,
+            hd,
             path,
             thumbnail: thumbnail.map(<[u8]>::to_vec),
             sender: sender.to_owned(),
@@ -1316,7 +1319,10 @@ impl MediaItem {
             {
                 return Vec::new();
             }
-            return vec![item(None, kind == GalleryKind::Video, path, thumbnail)];
+            let hd = path.is_some()
+                && kind == GalleryKind::Photo
+                && content.media().is_some_and(|media| media.hd);
+            return vec![item(None, kind == GalleryKind::Video, hd, path, thumbnail)];
         }
         let Content::Interactive {
             card: Some(card), ..
@@ -1341,7 +1347,7 @@ impl MediaItem {
                     .thumbnail
                     .as_deref()
                     .or(thumbnail.filter(|_| index.is_none()));
-                Some(item(index, false, Some(path), preview))
+                Some(item(index, false, false, Some(path), preview))
             })
             .collect()
     }
@@ -1699,6 +1705,7 @@ impl Content {
         self.keep_sticker_audio(old);
         if let (Some(new), Some(old)) = (self.media_mut(), old.media()) {
             new.path = old.path.clone();
+            new.hd = old.hd;
         }
         if let (
             Self::Image { motion: new, .. },
@@ -1721,6 +1728,7 @@ impl Content {
             for (new, old) in new.carousel.iter_mut().zip(&old.carousel) {
                 if let (Some(new), Some(old)) = (&mut new.image, &old.image) {
                     new.path = old.path.clone();
+                    new.hd = old.hd;
                 }
             }
         }
@@ -1735,6 +1743,7 @@ impl Content {
             && new.path.is_none()
         {
             new.path = old.path.clone();
+            new.hd = old.hd;
         }
         if let (
             Self::Image { motion: new, .. },
@@ -1762,6 +1771,7 @@ impl Content {
                     && new.path.is_none()
                 {
                     new.path = old.path.clone();
+                    new.hd = old.hd;
                 }
             }
         }
@@ -1772,14 +1782,19 @@ impl Content {
     /// carousel card's picture. Files elsewhere, such as a chosen download
     /// folder, are kept.
     pub fn forget_files_in(&mut self, dir: &std::path::Path) {
-        let forget = |path: &mut Option<PathBuf>, state: &mut MediaState| {
+        let forget = |path: &mut Option<PathBuf>, state: &mut MediaState| -> bool {
             if path.as_deref().is_some_and(|path| path.starts_with(dir)) {
                 *path = None;
                 *state = MediaState::Idle;
+                true
+            } else {
+                false
             }
         };
-        if let Some(media) = self.media_mut() {
-            forget(&mut media.path, &mut media.state);
+        if let Some(media) = self.media_mut()
+            && forget(&mut media.path, &mut media.state)
+        {
+            media.hd = false;
         }
         match self {
             Self::Image {
@@ -1789,13 +1804,17 @@ impl Content {
             | Self::Sticker {
                 audio: Some(motion),
                 ..
-            } => forget(&mut motion.path, &mut motion.state),
+            } => {
+                forget(&mut motion.path, &mut motion.state);
+            }
             Self::Interactive {
                 card: Some(card), ..
             } => {
                 for item in &mut card.carousel {
-                    if let Some(media) = item.image.as_mut() {
-                        forget(&mut media.path, &mut media.state);
+                    if let Some(media) = item.image.as_mut()
+                        && forget(&mut media.path, &mut media.state)
+                    {
+                        media.hd = false;
                     }
                 }
             }
@@ -2000,6 +2019,11 @@ fn with_caption(label: &str, caption: &Option<String>) -> String {
 /// Maximum size of an attachment downloaded without the reader asking.
 pub(crate) const ATTACHMENT_DOWNLOAD_LIMIT: u64 = 64 * 1024 * 1024;
 
+/// Serde skip helper for `false` boolean flags.
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Attachment metadata, download state, and optional local file. Download keys
 /// remain in the archive's raw message.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2014,6 +2038,9 @@ pub struct Media {
     /// Decrypted downloaded file.
     #[serde(default)]
     pub path: Option<PathBuf>,
+    /// Whether `path` holds WhatsApp's HD copy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub hd: bool,
     /// Non-persisted download state.
     #[serde(skip)]
     pub state: MediaState,
@@ -3853,6 +3880,7 @@ mod storage_tests {
             height: None,
             album: None,
             path: Some(path.into()),
+            hd: false,
             state: super::MediaState::Idle,
         };
         let mut cached = super::Content::Image {
@@ -4313,6 +4341,7 @@ mod tests {
             height: None,
             album: None,
             path: path.map(PathBuf::from),
+            hd: false,
             state: MediaState::Idle,
         };
         let content = |main: Option<&str>, cards: [Option<&str>; 2]| Content::Interactive {
@@ -4433,6 +4462,7 @@ mod tests {
             height: None,
             album: None,
             path: None,
+            hd: false,
             state: MediaState::Idle,
         }
     }
@@ -5019,5 +5049,88 @@ mod tests {
         assert_eq!(listed.links.len(), MEDIA_LIST_LIMIT, "cut to what is shown");
         assert!(listed.links_truncated, "600 addresses do not fit");
         assert!(!listed.media_truncated && !listed.docs_truncated);
+    }
+
+    #[test]
+    fn hd_badge_image_serde_and_local_path_helpers() {
+        // Legacy archived JSON without an `hd` field deserializes cleanly with `hd: false`.
+        let legacy = r#"{
+            "kind": "image",
+            "caption": null,
+            "media": {
+                "mime": "image/jpeg",
+                "size": 1234,
+                "width": 800,
+                "height": 600,
+                "path": "/cache/media/p1.jpg"
+            }
+        }"#;
+        let decoded: Content = serde_json::from_str(legacy).expect("legacy JSON decodes");
+        assert!(matches!(
+            &decoded,
+            Content::Image { media, .. } if !media.hd && media.path.as_deref() == Some(Path::new("/cache/media/p1.jpg"))
+        ));
+
+        // When `hd` is false, serialization omits the field completely.
+        let standard_json = serde_json::to_string(&decoded).expect("encodes standard");
+        assert!(
+            !standard_json.contains("\"hd\""),
+            "false hd must be omitted: {standard_json}"
+        );
+
+        // When `hd` is true, serialization preserves it across round-trip.
+        let mut hd_photo = Content::Image {
+            caption: None,
+            media: Media {
+                path: Some(PathBuf::from("/cache/media/p1-hd.jpg")),
+                hd: true,
+                ..media()
+            },
+            motion: None,
+        };
+        let hd_json = serde_json::to_string(&hd_photo).expect("encodes hd");
+        assert!(hd_json.contains("\"hd\":true"), "hd serialized: {hd_json}");
+        let round_tripped: Content = serde_json::from_str(&hd_json).expect("decodes hd");
+        assert_eq!(round_tripped, hd_photo);
+
+        // `keep_local_paths` and `fill_local_paths` carry `hd` alongside `path`.
+        let mut rederived = Content::Image {
+            caption: Some("new".into()),
+            media: media(),
+            motion: None,
+        };
+        rederived.keep_local_paths(&hd_photo);
+        assert!(rederived.media().is_some_and(|m| m.hd));
+
+        let mut merged = Content::Image {
+            caption: None,
+            media: media(),
+            motion: None,
+        };
+        merged.fill_local_paths(&hd_photo);
+        assert!(merged.media().is_some_and(|m| m.hd));
+
+        // `MediaItem::of_content` marks `hd` only when the HD photo file exists on disk.
+        let existing = MediaItem::of_content("p1", 10, &hd_photo, None, |_| true, "a", None);
+        assert_eq!(existing.len(), 1);
+        assert!(existing[0].hd);
+        let missing = MediaItem::of_content("p1", 10, &hd_photo, None, |_| false, "a", None);
+        assert_eq!(missing.len(), 1);
+        assert!(!missing[0].hd);
+
+        // `forget_files_in` clears `hd` when forgetting a cached file, but keeps it outside.
+        let mut external = Content::Image {
+            caption: None,
+            media: Media {
+                path: Some(PathBuf::from("/home/me/Downloads/p1-hd.jpg")),
+                hd: true,
+                ..media()
+            },
+            motion: None,
+        };
+        hd_photo.forget_files_in(Path::new("/cache/media"));
+        external.forget_files_in(Path::new("/cache/media"));
+        assert!(hd_photo.media().is_some_and(|m| m.path.is_none() && !m.hd));
+        assert!(external.media().is_some_and(|m| m.path.is_some() && m.hd));
     }
 }

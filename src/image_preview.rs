@@ -458,6 +458,7 @@ mod tests {
             id: id.into(),
             timestamp: 0,
             video: false,
+            hd: false,
             path: None,
             thumbnail: None,
             sender: String::new(),
