@@ -2977,6 +2977,28 @@ pub enum Scroll {
     Bottom,
 }
 
+/// Maximum number of return-to-spot jump origins kept per account.
+pub const MAX_RETURN_SPOTS: usize = 8;
+
+/// Where the reader was in a conversation before jumping to another message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReturnOrigin {
+    /// A specific message that was visible in the viewport or whose quote was
+    /// clicked.
+    Message(String),
+    /// The bottom of the conversation.
+    Bottom,
+}
+
+/// A saved reading position inside a single chat so the reader can return to
+/// their exact spot after following a quote, search hit, pinned notice, or
+/// unread jump.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReturnSpot {
+    pub chat: ChatId,
+    pub origin: ReturnOrigin,
+}
+
 /// How many chats a message may be forwarded to at once, as on WhatsApp.
 pub const FORWARD_LIMIT: usize = 5;
 
@@ -3696,6 +3718,21 @@ pub enum Action {
     MessageMenuOpened,
     /// Scrolls the open chat to a message.
     ScrollTo(String),
+    /// Scrolls the open chat to `target`, recording `origin` as the return
+    /// spot when jumping away from mid-history.
+    ScrollToFrom {
+        target: String,
+        origin: String,
+    },
+    /// Pops the top return-to-spot entry for the open chat and scrolls back to
+    /// that message (or to the bottom when the jump started there).
+    ReturnToJumpOrigin,
+    /// Pops the top return-to-spot entry once the reader has scrolled back
+    /// within view of it.
+    PopReturnSpot,
+    /// Clears return-to-spot entries for the open chat after the reader
+    /// returns to the bottom.
+    ClearReturnSpots,
     /// Goes to a replied message from the keys: as `ScrollTo`, but the
     /// message list moves only once the message is loaded.
     GoToReplied(String),

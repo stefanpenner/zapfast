@@ -433,6 +433,8 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             }
         } else if app.chat_search_visible() {
             actions.push(Action::CloseChatSearch);
+        } else if app.has_return_spot_in_open_chat() {
+            actions.push(Action::ReturnToJumpOrigin);
         } else if app.open_chat.is_some() {
             actions.push(Action::CloseChat);
         } else if app.locked_folder {

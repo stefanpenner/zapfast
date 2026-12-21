@@ -440,6 +440,10 @@ pub struct Conversation {
     /// Only then is reaching its top their ask for older messages: the unread
     /// divider also leaves the view near the top of a short chat (#1375).
     pub(crate) reader_moved: bool,
+    /// Bottom-most message visible in the viewport during the last transcript
+    /// layout pass, used as the return-to-spot origin when jumping away from
+    /// mid-history.
+    pub(crate) viewport_anchor: Option<String>,
 }
 
 /// A keyboard scroll the message list eases through, one instant step per
@@ -3330,6 +3334,7 @@ impl App {
             self.quick_switcher.mru_cycle = None;
         }
         self.conversations.remove(id);
+        self.return_spots.retain(|spot| spot.chat != id);
         // The recorded places belong to the account on screen, and chat ids
         // repeat across accounts.
         if !self.events_hidden {
@@ -3371,6 +3376,7 @@ impl App {
             self.quick_switcher.mru_cycle = None;
         }
         self.search_hits.retain(|message| message.chat != id);
+        self.return_spots.retain(|spot| spot.chat != id);
         // A locked or deleted chat keeps none of its pinned words on screen.
         self.pins.remove(id);
         self.chat_pins.remove(id);
@@ -5671,6 +5677,7 @@ impl App {
             }
             Event::ChatCleared { chat, through } => {
                 self.handle_chat_cleared(&chat, through, live);
+                self.return_spots.retain(|spot| spot.chat != chat);
                 self.stars.remove(&chat);
                 // Clearing the chat clears its pins in the archive too.
                 self.pins.remove(&chat);
@@ -6846,6 +6853,7 @@ impl App {
         self.reaction_target = None;
         self.reaction_anchor = None;
         self.emoji_jump = None;
+        self.return_spots.clear();
     }
 
     /// Closes a community parent container if it is currently open or
@@ -7858,6 +7866,7 @@ impl App {
             self.camera = None;
             self.emoji_jump = None;
             self.jump_highlight = None;
+            self.return_spots.clear();
             if let Some(previous) = self.open_chat.take() {
                 self.save_attachment_draft(&previous);
                 let draft = std::mem::take(&mut self.composer);
@@ -8179,6 +8188,8 @@ impl App {
     fn scroll_to_newest(&mut self) {
         self.scroll_to_bottom = true;
         self.scroll_to_bottom_forced = true;
+        self.scroll_anchor = None;
+        self.return_spots.clear();
         self.cursor_followed = self
             .open_chat
             .clone()
@@ -9349,14 +9360,19 @@ impl App {
                 if self.chat(&chat).is_none() {
                     return;
                 }
+                let same_chat = self.open_chat.as_deref() == Some(chat.as_str());
                 // A result picked in the search pane keeps the keyboard in
                 // the pane, so the arrows can walk on to the next one.
-                let from_pane =
-                    self.chat_search_visible() && self.open_chat.as_deref() == Some(chat.as_str());
+                let from_pane = self.chat_search_visible() && same_chat;
                 // So does a reader in this chat's message list: the list
                 // follows to the message instead (`follow_message` below).
-                let from_list =
-                    self.messages_focused && self.open_chat.as_deref() == Some(chat.as_str());
+                let from_list = self.messages_focused && same_chat;
+                if same_chat
+                    && (!self.chat(&chat).is_some_and(|source| source.locked)
+                        || self.locked_folder_open())
+                {
+                    self.record_return_spot(&chat, Some(&message), None);
+                }
                 self.open_chat(chat.clone());
                 // A locked chat stays shut outside its folder, even for a
                 // notification clicked before the chat was locked.
@@ -9996,17 +10012,25 @@ impl App {
                 let Some(chat) = self.open_chat.clone() else {
                     return;
                 };
-                let Some(divider) = self
+                let Some(count) = self
                     .unread_divider
-                    .as_mut()
+                    .as_ref()
                     .filter(|divider| divider.chat == chat && divider.count > 0)
+                    .map(|divider| divider.count)
                 else {
                     return;
                 };
-                divider.placed = false;
-                let count = divider.count;
+                self.record_return_spot(&chat, None, None);
+                if let Some(divider) = self
+                    .unread_divider
+                    .as_mut()
+                    .filter(|divider| divider.chat == chat)
+                {
+                    divider.placed = false;
+                }
                 self.scroll_to_bottom = false;
                 self.scroll_to_bottom_forced = false;
+                self.at_bottom = false;
                 self.scroll_anchor = None;
                 let loaded_incoming = self.conversations.get(&chat).map_or(0, |conversation| {
                     conversation
@@ -11493,6 +11517,8 @@ impl App {
                 // Ctrl+End and the return-to-bottom button are explicit: they
                 // must win over a message bubble's retained keyboard focus.
                 self.scroll_to_bottom_forced = true;
+                self.scroll_anchor = None;
+                self.return_spots.clear();
                 // From the focused message list standing on the newest
                 // message, it then follows new messages, as End does.
                 if self.messages_focused && self.cursor_on_newest() {
@@ -11606,6 +11632,45 @@ impl App {
             }
             Action::ScrollTo(id) => {
                 self.scroll_to_message(id, true);
+            }
+            Action::ScrollToFrom { target, origin } => {
+                self.scroll_to_message_inner(target, true, true, Some(&origin));
+            }
+            Action::ReturnToJumpOrigin => {
+                let Some(chat) = self.open_chat.clone() else {
+                    return;
+                };
+                self.return_spots.retain(|spot| spot.chat == chat);
+                let Some(spot) = self.return_spots.pop() else {
+                    return;
+                };
+                match spot.origin {
+                    crate::model::ReturnOrigin::Message(id) => {
+                        self.scroll_to_message_inner(id, true, false, None);
+                    }
+                    crate::model::ReturnOrigin::Bottom => {
+                        self.scroll_to_bottom = true;
+                        self.scroll_to_bottom_forced = true;
+                        self.scroll_anchor = None;
+                        self.return_spots.clear();
+                        if self.messages_focused && self.cursor_on_newest() {
+                            self.scroll_to_newest();
+                        }
+                    }
+                }
+            }
+            Action::PopReturnSpot => {
+                if let Some(chat) = self.open_chat.as_deref()
+                    && self
+                        .return_spots
+                        .last()
+                        .is_some_and(|spot| spot.chat == chat)
+                {
+                    self.return_spots.pop();
+                }
+            }
+            Action::ClearReturnSpots => {
+                self.return_spots.clear();
             }
             Action::GoToReplied(id) => {
                 let Some(chat) = self.open_chat.clone() else {
@@ -13601,14 +13666,90 @@ impl App {
         }
     }
 
+    /// Records the reader's current reading spot in `chat` before jumping away
+    /// to `target`. When pinned at the bottom, records `ReturnOrigin::Bottom`;
+    /// otherwise records `origin_hint` (if provided and distinct from `target`)
+    /// or the current viewport/cursor anchor. Bounded to `MAX_RETURN_SPOTS`.
+    fn record_return_spot(&mut self, chat: &str, target: Option<&str>, origin_hint: Option<&str>) {
+        if self.open_chat.as_deref() != Some(chat) {
+            return;
+        }
+        self.return_spots.retain(|spot| spot.chat == chat);
+        let origin = if self.at_bottom || self.scroll_to_bottom {
+            crate::model::ReturnOrigin::Bottom
+        } else {
+            let candidate = origin_hint
+                .filter(|id| target != Some(*id))
+                .or_else(|| {
+                    self.scroll_anchor
+                        .as_deref()
+                        .filter(|id| target != Some(*id))
+                })
+                .or_else(|| {
+                    self.messages_focused
+                        .then(|| self.message_cursor.get(chat).map(String::as_str))
+                        .flatten()
+                        .filter(|id| target != Some(*id))
+                })
+                .or_else(|| {
+                    self.conversations
+                        .get(chat)
+                        .and_then(|conversation| conversation.viewport_anchor.as_deref())
+                        .filter(|id| target != Some(*id))
+                })
+                .or_else(|| {
+                    self.jump_highlight
+                        .as_ref()
+                        .filter(|jump| jump.chat == chat)
+                        .map(|jump| jump.message.as_str())
+                        .filter(|id| target != Some(*id))
+                })
+                .or_else(|| {
+                    self.message_cursor
+                        .get(chat)
+                        .map(String::as_str)
+                        .filter(|id| target != Some(*id))
+                });
+            let Some(anchor_id) = candidate else {
+                return;
+            };
+            crate::model::ReturnOrigin::Message(anchor_id.to_owned())
+        };
+        let spot = crate::model::ReturnSpot {
+            chat: chat.to_owned(),
+            origin,
+        };
+        if self.return_spots.last() == Some(&spot) {
+            return;
+        }
+        if self.return_spots.len() >= crate::model::MAX_RETURN_SPOTS {
+            self.return_spots.remove(0);
+        }
+        self.return_spots.push(spot);
+    }
+
     /// Scrolls the open chat to message `id`, loading older history toward it
     /// when it is not loaded; `follow` also makes it the list's current one.
     /// Returns whether it asked for that history.
     fn scroll_to_message(&mut self, id: String, follow: bool) -> bool {
-        self.scroll_to_bottom = false;
+        self.scroll_to_message_inner(id, follow, true, None)
+    }
+
+    fn scroll_to_message_inner(
+        &mut self,
+        id: String,
+        follow: bool,
+        record_origin: bool,
+        origin_hint: Option<&str>,
+    ) -> bool {
         let Some(chat) = self.open_chat.clone() else {
             return false;
         };
+        if record_origin {
+            self.record_return_spot(&chat, Some(&id), origin_hint);
+        }
+        self.scroll_to_bottom = false;
+        self.at_bottom = false;
         let asked = self.load_until(&chat, &id);
         if follow {
             self.follow_message(&chat, &id);

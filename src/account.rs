@@ -43,6 +43,11 @@ pub struct Account {
     pub contacts: HashMap<String, Contact>,
     pub conversations: HashMap<ChatId, Conversation>,
     pub open_chat: Option<ChatId>,
+    /// Bounded stack of reading positions to return to after jumping within
+    /// the open chat (quote reply, search hit, pinned notice, unread jump).
+    /// Strictly isolated per account and cleared on chat switch or return to
+    /// bottom.
+    pub return_spots: Vec<crate::model::ReturnSpot>,
     /// Recently visited chat ids in this account, most recent first.
     pub mru_chats: Vec<ChatId>,
     /// The background-history state last sent to this account's worker: the
@@ -225,6 +230,19 @@ impl Account {
         self.status_caption.clear();
     }
 
+    /// Top saved return-to-spot origin for `chat`, if any.
+    pub fn top_return_spot(&self, chat: &str) -> Option<&crate::model::ReturnSpot> {
+        self.return_spots.last().filter(|spot| spot.chat == chat)
+    }
+
+    /// Whether the currently open chat has a return-to-spot origin on its
+    /// stack.
+    pub fn has_return_spot_in_open_chat(&self) -> bool {
+        self.open_chat
+            .as_deref()
+            .is_some_and(|chat| self.top_return_spot(chat).is_some())
+    }
+
     /// Creates isolated chat, draft and backend state for one linked account.
     pub fn new(
         id: AccountId,
@@ -260,6 +278,7 @@ impl Account {
             contacts: HashMap::new(),
             conversations: HashMap::new(),
             open_chat,
+            return_spots: Vec::new(),
             mru_chats: Vec::new(),
             prefetch_sent: None,
             scroll_chat_into_view: None,
