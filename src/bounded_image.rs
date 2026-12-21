@@ -119,6 +119,7 @@ struct Work {
 impl Work {
     /// Starts `work` on a thread of its own; the URI answers `Pending` until
     /// it is done. The thread's handle is handed back.
+    #[cfg(test)]
     fn start(
         &self,
         ctx: &egui::Context,
@@ -323,12 +324,20 @@ impl BoundedImageLoader {
 /// A decode waiting for a worker, given the worker's scratch buffer.
 type Job = Box<dyn FnOnce(&mut Vec<u8>) + Send>;
 
-/// Threads that decode pictures. A thread per picture gave each picture its
-/// own short-lived buffers of full-size pixels, which glibc's heap kept once
-/// freed: 200 photos scrolled past left 35 MB of free heap held. Two
-/// long-lived workers decode into a buffer each that they reuse while
-/// pictures keep coming, and let go once none is waiting.
-const DECODERS: usize = 2;
+/// Number of long-lived worker threads that decode and scale pictures.
+/// A thread per picture gave each picture its own short-lived buffers of
+/// full-size pixels, which glibc's heap kept once freed: 200 photos scrolled
+/// past left 35 MB of free heap held. A bounded pool of `2..=6` workers
+/// scales with CPU cores so 2x2 albums, media grids, and viewer photos decode
+/// in parallel while reusing each worker's scratch buffer and releasing it
+/// once no picture is waiting.
+fn decoder_threads() -> usize {
+    (std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        / 2)
+    .clamp(2, 6)
+}
 
 /// The most scratch a decoder keeps between pictures: a 12-megapixel photo's
 /// pixels. A larger one is decoded into a buffer let go afterwards.
@@ -370,7 +379,7 @@ impl Decoders {
             quiet,
             trims: AtomicUsize::new(0),
         });
-        for index in 0..DECODERS {
+        for index in 0..decoder_threads() {
             let receive = Arc::clone(&receive);
             // Workers hold the pool weakly, so a test's pool ends with it.
             let decoders = Arc::downgrade(&decoders);
@@ -908,12 +917,10 @@ impl ImageLoader for FittedImageLoader {
                 && exceeds(image, side)
             {
                 let image = Arc::clone(image);
-                self.work.start(
-                    ctx,
-                    uri,
-                    format!("zapfast::bounded_image::fit({uri:?})"),
-                    move || Ok(fit(&image, side)),
-                );
+                let request = self.work.begin(ctx, uri);
+                decode_later(Box::new(move |_scratch| {
+                    request.finish(Ok(fit(&image, side)));
+                }));
                 return Ok(ImagePoll::Pending { size: None });
             }
             match result {
@@ -1852,5 +1859,30 @@ mod tests {
         let alloc_bomb = pixel_bomb_png(25_000);
         assert!(oriented_dimensions(&alloc_bomb).is_err());
         assert!(decode_oriented(&alloc_bomb).is_err());
+    }
+
+    #[test]
+    fn decoder_pool_scales_within_bounds_and_runs_jobs_in_parallel() {
+        let threads = decoder_threads();
+        assert!(
+            (2..=6).contains(&threads),
+            "decoder_threads() must stay in 2..=6, got {threads}"
+        );
+        let decoders = Decoders::start(Duration::from_secs(5));
+        let barrier = Arc::new(std::sync::Barrier::new(threads));
+        let (done, finished) = std::sync::mpsc::channel();
+        for _ in 0..threads {
+            let barrier = Arc::clone(&barrier);
+            let done = done.clone();
+            decoders.push(Box::new(move |_| {
+                barrier.wait();
+                let _ = done.send(());
+            }));
+        }
+        for _ in 0..threads {
+            finished
+                .recv_timeout(Duration::from_secs(5))
+                .expect("all decoder threads should make progress in parallel");
+        }
     }
 }

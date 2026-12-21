@@ -671,6 +671,15 @@ const UNARCHIVE_CHATS_AT: &str = "unarchive_chats_at";
 const LINK_PREVIEWS_DISABLED: &str = "link_previews_disabled";
 const LINK_PREVIEWS_DISABLED_AT: &str = "link_previews_disabled_at";
 
+/// Attachment download metadata fetched in one SQLite round-trip.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadContext {
+    pub raw: Option<Vec<u8>>,
+    pub hd_raw: Option<Vec<u8>>,
+    pub from_me: bool,
+    pub sender: String,
+}
+
 impl Archive {
     /// Unlocks the on-disk archive with its OS keyring key, migrating plaintext
     /// archives before their first encrypted use. Never falls back to plaintext.
@@ -3271,6 +3280,63 @@ impl Archive {
             )
             .optional()
             .map(Option::flatten)
+    }
+
+    /// Returns everything needed to start an attachment download in a single
+    /// SQLite round-trip: the message's raw protobuf, any matching HD photo
+    /// copy from the same sender (including known LID/PN aliases), whether the
+    /// message is from us, and its sender id.
+    pub fn download_context(&self, chat: &str, id: &str) -> Result<Option<DownloadContext>> {
+        self.connection
+            .query_row(
+                "SELECT
+                    m.raw,
+                    CASE
+                        WHEN json_valid(m.content)
+                         AND json_extract(m.content, '$.kind') = 'image' THEN (
+                            SELECT c.raw FROM hd_photos c
+                            WHERE c.chat = m.chat AND c.parent = m.id
+                              AND (
+                                  m.sender = c.sender
+                                  OR (
+                                      m.sender <> '' AND c.sender <> ''
+                                      AND COALESCE(
+                                          (SELECT l.pn || '@s.whatsapp.net' FROM lids l
+                                           WHERE l.lid <> '' AND l.pn <> ''
+                                             AND length(m.sender) > 4
+                                             AND substr(m.sender, -4) = '@lid'
+                                             AND l.lid = substr(m.sender, 1, length(m.sender) - 4)),
+                                          m.sender
+                                      ) = COALESCE(
+                                          (SELECT l.pn || '@s.whatsapp.net' FROM lids l
+                                           WHERE l.lid <> '' AND l.pn <> ''
+                                             AND length(c.sender) > 4
+                                             AND substr(c.sender, -4) = '@lid'
+                                             AND l.lid = substr(c.sender, 1, length(c.sender) - 4)),
+                                          c.sender
+                                      )
+                                  )
+                              )
+                            ORDER BY (m.sender = c.sender) DESC, c.sender ASC
+                            LIMIT 1
+                        )
+                        ELSE NULL
+                    END,
+                    m.from_me,
+                    m.sender
+                 FROM messages m
+                 WHERE m.chat = ?1 AND m.id = ?2",
+                params![chat, id],
+                |row| {
+                    Ok(DownloadContext {
+                        raw: row.get(0)?,
+                        hd_raw: row.get(1)?,
+                        from_me: row.get(2)?,
+                        sender: row.get(3)?,
+                    })
+                },
+            )
+            .optional()
     }
 
     /// Advances delivery state, except that `Failed` may replace it. Stores the
@@ -5946,6 +6012,75 @@ pub(crate) mod tests {
             .save_hd_photo(group, "alice-only", "", b"empty-child")
             .expect("save");
         assert_eq!(archive.hd_photo_raw(group, "alice-only").unwrap(), None);
+    }
+
+    #[test]
+    fn download_context_fetches_raw_hd_and_sender_in_one_query() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let archive = Archive::open(&dir.path().join("archive.db")).expect("open");
+        let group = "120363000000000099@g.us";
+        let alice_lid = "77777@lid";
+        let alice_pn = "15557777777@s.whatsapp.net";
+        let bob_pn = "15558888888@s.whatsapp.net";
+        archive.ensure_chat(group, "Group").expect("chat");
+        archive.put_lid("77777", "15557777777").expect("alias");
+
+        let mut photo = message(group, "p1", 10, false);
+        photo.sender = alice_lid.into();
+        photo.content = Content::Image {
+            motion: None,
+            caption: None,
+            media: crate::model::Media {
+                mime: "image/jpeg".into(),
+                size: 100,
+                width: None,
+                height: None,
+                album: None,
+                path: None,
+                hd: false,
+                state: crate::model::MediaState::Idle,
+            },
+        };
+        archive
+            .insert_message(&photo, Some(b"std-raw"))
+            .expect("insert photo");
+        archive
+            .save_hd_photo(group, "p1", alice_pn, b"hd-raw")
+            .expect("save hd");
+        archive
+            .save_hd_photo(group, "p1", bob_pn, b"spoof-raw")
+            .expect("save spoof");
+
+        let ctx = archive
+            .download_context(group, "p1")
+            .expect("query")
+            .expect("present");
+        assert_eq!(ctx.raw.as_deref(), Some(&b"std-raw"[..]));
+        assert_eq!(ctx.hd_raw.as_deref(), Some(&b"hd-raw"[..]));
+        assert!(!ctx.from_me);
+        assert_eq!(ctx.sender, alice_lid);
+
+        let mut text = message(group, "t1", 11, true);
+        text.sender = "".into();
+        archive
+            .insert_message(&text, Some(b"text-raw"))
+            .expect("insert text");
+        archive
+            .save_hd_photo(group, "t1", "", b"ignored")
+            .expect("save hd on non-image");
+        let ctx = archive
+            .download_context(group, "t1")
+            .expect("query")
+            .expect("present");
+        assert_eq!(ctx.raw.as_deref(), Some(&b"text-raw"[..]));
+        assert_eq!(ctx.hd_raw, None, "non-image messages never return hd_raw");
+        assert!(ctx.from_me);
+        assert_eq!(ctx.sender, "");
+
+        assert_eq!(
+            archive.download_context(group, "missing").expect("query"),
+            None
+        );
     }
 
     fn furnished_chat(archive: &Archive, chat: &str, media: &Path) -> String {

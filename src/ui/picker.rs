@@ -1985,16 +1985,22 @@ impl FileStamp {
     }
 }
 
-/// A memoized motion probe: the animated flag plus the file stamp it was read
-/// from.
+/// How long a memoized motion probe is trusted before re-checking the file's
+/// metadata on disk, so steady-state 120 Hz frames perform zero `stat()` calls.
+const MOTION_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A memoized motion probe: the animated flag, the file stamp it was read
+/// from, and when that stamp was last verified on disk.
 #[derive(Clone, Debug, PartialEq)]
 struct MotionEntry {
     animated: bool,
     stamp: FileStamp,
+    checked_at: std::time::Instant,
 }
 
-/// Caches one motion probe per sticker path, re-probing only when the file
-/// changes on disk. Without this the picker opened and read every visible
+/// Caches one motion probe per sticker path, re-checking disk metadata at most
+/// once per [`MOTION_RECHECK_INTERVAL`] and re-probing only when the file
+/// changed on disk. Without this the picker opened and read every visible
 /// sticker every frame, which made tiles flicker between empty and decoded
 /// and, when a read failed, left tiles permanently blank.
 #[derive(Clone, Default)]
@@ -2002,25 +2008,53 @@ struct MotionMemo(HashMap<PathBuf, MotionEntry>);
 
 impl MotionMemo {
     /// Returns whether `path` moves, calling `probe` only when the cached
-    /// result is missing or the file changed since it was last probed.
+    /// result is missing or the file changed on disk after
+    /// [`MOTION_RECHECK_INTERVAL`].
     ///
     /// A failed probe is not memoized: on Windows a sharing violation or a
     /// transient read error would otherwise be remembered as "still" and an
     /// animated sticker would stay misclassified until the file next changed.
     fn moves(&mut self, path: &Path, probe: impl FnOnce(&Path) -> Option<bool>) -> bool {
-        let stamp = FileStamp::of(path);
-        if let Some(entry) = self.0.get(path)
-            && entry.stamp == stamp
-        {
-            return entry.animated;
+        self.moves_at(path, std::time::Instant::now(), probe)
+    }
+
+    fn moves_at(
+        &mut self,
+        path: &Path,
+        now: std::time::Instant,
+        probe: impl FnOnce(&Path) -> Option<bool>,
+    ) -> bool {
+        if let Some(entry) = self.0.get_mut(path) {
+            if now.duration_since(entry.checked_at) < MOTION_RECHECK_INTERVAL {
+                return entry.animated;
+            }
+            let stamp = FileStamp::of(path);
+            if entry.stamp == stamp {
+                entry.checked_at = now;
+                return entry.animated;
+            }
+            let Some(animated) = probe(path) else {
+                return false;
+            };
+            entry.animated = animated;
+            entry.stamp = stamp;
+            entry.checked_at = now;
+            return animated;
         }
+        let stamp = FileStamp::of(path);
         let Some(animated) = probe(path) else {
             // Report "still" for this frame without caching the failure, so the
             // next frame retries instead of trusting a transient error.
             return false;
         };
-        self.0
-            .insert(path.to_path_buf(), MotionEntry { animated, stamp });
+        self.0.insert(
+            path.to_path_buf(),
+            MotionEntry {
+                animated,
+                stamp,
+                checked_at: now,
+            },
+        );
         animated
     }
 }
@@ -2107,17 +2141,33 @@ mod motion_tests {
             reads.set(reads.get() + 1);
             probe_motion(path)
         };
-        assert!(memo.moves(&path, probe), "animated header is detected");
-        assert!(memo.moves(&path, probe), "the memo answers the next probe");
+        let t0 = std::time::Instant::now();
+        assert!(
+            memo.moves_at(&path, t0, probe),
+            "animated header is detected"
+        );
+        assert!(
+            memo.moves_at(&path, t0 + std::time::Duration::from_millis(16), probe),
+            "the memo answers the next frame without touching disk"
+        );
         assert_eq!(
             reads.get(),
             1,
             "an unchanged file must not be re-read per frame"
         );
-        // A different-sized still header changes the file stamp, so the memo
-        // re-probes instead of trusting a stale result.
+        // A different-sized still header changes the file stamp; within the
+        // recheck interval the memo serves from memory with zero stat() calls,
+        // and once the interval elapses it re-stats and re-probes.
         std::fs::write(&path, b"RIFF0000WEBPVP8X still").expect("writes a still header");
-        assert!(!memo.moves(&path, probe), "a changed file is re-probed");
+        assert!(
+            memo.moves_at(&path, t0 + std::time::Duration::from_secs(1), probe),
+            "within the recheck interval steady-state frames do not stat the file"
+        );
+        assert_eq!(reads.get(), 1);
+        assert!(
+            !memo.moves_at(&path, t0 + MOTION_RECHECK_INTERVAL, probe),
+            "a changed file is re-probed once the recheck interval elapses"
+        );
         assert_eq!(reads.get(), 2);
         let _ = std::fs::remove_dir_all(dir);
     }
