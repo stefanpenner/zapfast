@@ -3316,6 +3316,17 @@ pub enum Action {
     },
     CopyText(String),
     CopyImage(PathBuf),
+    /// Runs on-device Vision OCR on a downloaded image and copies recognized text.
+    RecognizeImageText(PathBuf),
+    /// Opens the native OS Share Sheet for a downloaded file near `pos`.
+    ShareFile {
+        path: PathBuf,
+        pos: Option<egui::Pos2>,
+    },
+    /// Toggles native macOS Quick Look preview for a downloaded file.
+    QuickLook(PathBuf),
+    /// Scrolls the open chat back to its first unread message separator.
+    JumpToUnread,
     /// Closes the toast at this index. Only errors wait to be dismissed.
     DismissToast(usize),
     /// Starts a reply to a message in the open chat.

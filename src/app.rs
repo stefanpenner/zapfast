@@ -1216,6 +1216,9 @@ pub struct App {
     /// runs read none.
     #[cfg(target_os = "macos")]
     macos_power: Option<crate::macos_power::Monitor>,
+    /// On-device Vision OCR results returned from background worker threads.
+    ocr_tx: std::sync::mpsc::Sender<Result<String, String>>,
+    ocr_rx: std::sync::mpsc::Receiver<Result<String, String>>,
     /// The desktop portal's light or dark preference, which winit does not
     /// report on Linux. Tests and demo runs read none.
     #[cfg(target_os = "linux")]
@@ -1885,6 +1888,7 @@ impl App {
         let locale = crate::i18n::resolve(settings.interface_language);
         // With a password set, ZapFast starts locked.
         let app_lock = crate::app_lock::AppLock::new(settings.app_lock_hash.is_some());
+        let (ocr_tx, ocr_rx) = std::sync::mpsc::channel();
         let tray_lockable = settings.app_lock_hash.is_some();
         let mut app = Self {
             dirs,
@@ -2128,6 +2132,8 @@ impl App {
             power: fastframe_power::Power::fixed(Default::default()),
             #[cfg(target_os = "macos")]
             macos_power: None,
+            ocr_tx,
+            ocr_rx,
             #[cfg(target_os = "linux")]
             system_appearance: None,
             #[cfg(test)]
@@ -9354,6 +9360,9 @@ impl App {
             }
             Action::FitImage => {
                 if let Some(preview) = &mut self.image_preview {
+                    if !preview.is_fit() {
+                        crate::macos_native::haptic_alignment();
+                    }
                     preview.fit();
                 }
             }
@@ -9612,6 +9621,94 @@ impl App {
             }
             Action::CopyImage(path) => {
                 self.backend.send(Command::PrepareClipboardImage(path));
+            }
+            Action::RecognizeImageText(path) => {
+                let locked = self.app_lock.is_locked()
+                    || self
+                        .open_chat
+                        .as_deref()
+                        .and_then(|id| self.chat(id))
+                        .is_some_and(|chat| chat.locked && !self.locked_folder_open());
+                if locked {
+                    return;
+                }
+                if !path.is_file() {
+                    self.toast_error(crate::i18n::gettext(self.locale, "The file is unavailable"));
+                    return;
+                }
+                let tx = self.ocr_tx.clone();
+                let ctx_clone = ctx.clone();
+                let waker = self.waker.clone();
+                let _ = std::thread::Builder::new()
+                    .name("zapfast-ocr".to_owned())
+                    .spawn(move || {
+                        let result = crate::macos_native::recognize_text_from_image(&path);
+                        let _ = tx.send(result);
+                        ctx_clone.request_repaint();
+                        waker.wake();
+                    });
+            }
+            Action::ShareFile { path, pos } => {
+                let locked = self.app_lock.is_locked()
+                    || self
+                        .open_chat
+                        .as_deref()
+                        .and_then(|id| self.chat(id))
+                        .is_some_and(|chat| chat.locked && !self.locked_folder_open());
+                if locked {
+                    return;
+                }
+                if let Err(error) = crate::macos_native::show_share_sheet(&path, pos) {
+                    log::debug!("native share sheet unavailable: {error}");
+                    self.toast_error(crate::i18n::gettext(self.locale, "The file is unavailable"));
+                }
+            }
+            Action::QuickLook(path) => {
+                let locked = self.app_lock.is_locked()
+                    || self
+                        .open_chat
+                        .as_deref()
+                        .and_then(|id| self.chat(id))
+                        .is_some_and(|chat| chat.locked && !self.locked_folder_open());
+                if locked {
+                    return;
+                }
+                if let Err(error) = crate::macos_native::toggle_quick_look(&path) {
+                    log::debug!("Quick Look unavailable: {error}");
+                    self.toast_error(crate::i18n::gettext(self.locale, "The file is unavailable"));
+                }
+            }
+            Action::JumpToUnread => {
+                let Some(chat) = self.open_chat.clone() else {
+                    return;
+                };
+                let Some(divider) = self
+                    .unread_divider
+                    .as_mut()
+                    .filter(|divider| divider.chat == chat && divider.count > 0)
+                else {
+                    return;
+                };
+                divider.placed = false;
+                let count = divider.count;
+                self.scroll_to_bottom = false;
+                self.scroll_to_bottom_forced = false;
+                self.scroll_anchor = None;
+                let loaded_incoming = self.conversations.get(&chat).map_or(0, |conversation| {
+                    conversation
+                        .messages
+                        .iter()
+                        .filter(|message| {
+                            !message.from_me && !crate::model::local_message_id(&message.id)
+                        })
+                        .count()
+                });
+                if loaded_incoming < count as usize {
+                    self.actions.push(Action::LoadOlder {
+                        chat,
+                        explicit: true,
+                    });
+                }
             }
             Action::DismissToast(index) => {
                 if index < self.toasts.len() {
@@ -10561,6 +10658,7 @@ impl App {
                 message,
                 emoji,
             } => {
+                crate::macos_native::haptic_generic();
                 // Only a reaction chosen in the open picker hands focus back
                 // to the list that opened it.
                 let picker_open = self.reaction_target.is_some();
@@ -12256,6 +12354,25 @@ impl App {
         // phone keeps notifying, and notifications here say nothing.
         if self.app_lock.is_locked() {
             self.window_focused = false;
+            crate::macos_native::close_quick_look();
+        }
+        while let Ok(result) = self.ocr_rx.try_recv() {
+            match result {
+                Ok(text) if !text.is_empty() => {
+                    ctx.copy_text(text);
+                    self.toast(crate::i18n::gettext(self.locale, "Copied text from image"));
+                }
+                Ok(_) => {
+                    self.toast(crate::i18n::gettext(self.locale, "No text found in image"));
+                }
+                Err(error) => {
+                    log::debug!("Vision OCR failed: {error}");
+                    self.toast_error(crate::i18n::gettext(
+                        self.locale,
+                        "Could not read text from image",
+                    ));
+                }
+            }
         }
         self.report_presence();
         self.handle_power();
@@ -13999,6 +14116,8 @@ impl App {
     }
 
     pub fn shutdown(&mut self) {
+        crate::macos_native::close_quick_look();
+        crate::macos_hdr::clear_cache();
         self.call_tones.set(None);
         self.save_state();
         self.flush_open_draft();

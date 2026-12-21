@@ -657,6 +657,22 @@ fn message_keys(app: &mut App, ctx: &egui::Context, chat: &str, id: &str) -> Vec
             if take_space_or_enter(input) {
                 actions.push(Action::OpenMessageMenu(id.to_owned()));
             }
+        } else if cfg!(target_os = "macos")
+            && matches!(
+                &message.content,
+                crate::model::Content::Document { media, .. }
+                    | crate::model::Content::Image { media, .. }
+                    if media.path.as_ref().is_some_and(|path| path.is_file())
+            )
+            && take_plain_once(input, Key::Space)
+        {
+            if let Some(path) = message
+                .content
+                .media()
+                .and_then(|media| media.path.as_ref())
+            {
+                actions.push(Action::QuickLook(path.clone()));
+            }
         } else if take_plain(input, Key::R) {
             if view::can_reply(&message.content) {
                 actions.push(Action::Reply(id.to_owned()));
@@ -3662,5 +3678,195 @@ mod tests {
         // Removing a chat removes it from MRU.
         app.forget_chat_for_test(&ids[0]);
         assert!(!app.account().mru_chats.contains(&ids[0]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn quick_look_space_only_triggers_for_focused_downloaded_document_or_photo() {
+        use crate::app::Conversation;
+        use crate::model::{Content, Delivery, Media, MediaState, Message};
+
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("report.pdf");
+        let photo = dir.path().join("photo.jpg");
+        let audio = dir.path().join("voice.ogg");
+        let video = dir.path().join("clip.mp4");
+        std::fs::write(&pdf, b"%PDF-1.4").unwrap();
+        std::fs::write(&photo, b"jpeg").unwrap();
+        std::fs::write(&audio, b"ogg").unwrap();
+        std::fs::write(&video, b"mp4").unwrap();
+
+        let (_root, mut app, ids) = app_with_chats(1);
+        let chat = ids[0].clone();
+        app.open_chat = Some(chat.clone());
+        let make_media = |mime: &str, path: Option<std::path::PathBuf>| Media {
+            mime: mime.to_owned(),
+            size: 1024,
+            width: None,
+            height: None,
+            album: None,
+            path,
+            hd: false,
+            state: MediaState::Idle,
+        };
+        let make_msg = |id: &str, content: Content| Message {
+            id: id.to_owned(),
+            chat: chat.clone(),
+            sender: chat.clone(),
+            sender_name: None,
+            from_me: false,
+            timestamp: 1_700_000_000,
+            content,
+            status: Delivery::None,
+            delivered_at: None,
+            read_at: None,
+            quoted: None,
+            reactions: Vec::new(),
+            edited: false,
+            mentions: Vec::new(),
+            forwarded: false,
+            thumbnail: None,
+            history_order: None,
+        };
+        app.conversations.insert(
+            chat.clone(),
+            Conversation {
+                messages: vec![
+                    make_msg(
+                        "doc",
+                        Content::Document {
+                            media: make_media("application/pdf", Some(pdf.clone())),
+                            file_name: "report.pdf".to_owned(),
+                            caption: None,
+                            pages: Some(3),
+                        },
+                    ),
+                    make_msg(
+                        "img",
+                        Content::Image {
+                            media: make_media("image/jpeg", Some(photo.clone())),
+                            caption: None,
+                            motion: None,
+                        },
+                    ),
+                    make_msg(
+                        "voice",
+                        Content::Audio {
+                            media: make_media("audio/ogg", Some(audio)),
+                            seconds: Some(5),
+                            waveform: Vec::new(),
+                            voice_note: true,
+                        },
+                    ),
+                    make_msg(
+                        "vid",
+                        Content::Video {
+                            media: make_media("video/mp4", Some(video)),
+                            caption: None,
+                            seconds: Some(3),
+                            gif: false,
+                            note: false,
+                        },
+                    ),
+                    make_msg(
+                        "missing",
+                        Content::Document {
+                            media: make_media("application/pdf", Some(dir.path().join("gone.pdf"))),
+                            file_name: "gone.pdf".to_owned(),
+                            caption: None,
+                            pages: None,
+                        },
+                    ),
+                ]
+                .into(),
+                complete: true,
+                ..Default::default()
+            },
+        );
+
+        let ctx = egui::Context::default();
+        let list_id = crate::ui::conversation::messages_list_id(&chat);
+        let composer_id = egui::Id::unique("composer-text");
+        let release_space = |ctx: &egui::Context| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: Key::Space,
+                        physical_key: None,
+                        pressed: false,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            out.textures_delta.clear();
+        };
+
+        // 1. Focused downloaded document -> Space triggers QuickLook once (held repeat ignored).
+        ctx.memory_mut(|m| m.request_focus(list_id));
+        app.message_cursor.insert(chat.clone(), "doc".to_owned());
+        app.actions.clear();
+        let survived = press(&mut app, &ctx, Key::Space, Modifiers::NONE);
+        assert!(!survived);
+        assert_eq!(app.actions, [Action::QuickLook(pdf.clone())]);
+
+        // Held repeat of Space without releasing must not re-toggle QuickLook.
+        ctx.memory_mut(|m| m.request_focus(list_id));
+        app.actions.clear();
+        let survived = press(&mut app, &ctx, Key::Space, Modifiers::NONE);
+        assert!(!survived);
+        assert!(app.actions.is_empty());
+        release_space(&ctx);
+
+        // 2. Focused downloaded photo -> fresh Space triggers QuickLook.
+        ctx.memory_mut(|m| m.request_focus(list_id));
+        app.message_cursor.insert(chat.clone(), "img".to_owned());
+        app.actions.clear();
+        let survived = press(&mut app, &ctx, Key::Space, Modifiers::NONE);
+        assert!(!survived);
+        assert_eq!(app.actions, [Action::QuickLook(photo)]);
+        release_space(&ctx);
+
+        // 3. Voice note, video, and missing file -> Space MUST NOT trigger QuickLook.
+        for id in ["voice", "vid", "missing"] {
+            ctx.memory_mut(|m| m.request_focus(list_id));
+            app.message_cursor.insert(chat.clone(), id.to_owned());
+            app.actions.clear();
+            let _ = press(&mut app, &ctx, Key::Space, Modifiers::NONE);
+            assert!(
+                !app.actions
+                    .iter()
+                    .any(|a| matches!(a, Action::QuickLook(_))),
+                "QuickLook should not trigger for {id}: {:?}",
+                app.actions
+            );
+            release_space(&ctx);
+        }
+
+        // 4. Composer focused -> Space MUST NEVER trigger QuickLook!
+        app.message_cursor.insert(chat.clone(), "doc".to_owned());
+        ctx.memory_mut(|m| m.request_focus(composer_id));
+        app.actions.clear();
+        let survived = press(&mut app, &ctx, Key::Space, Modifiers::NONE);
+        assert!(survived);
+        assert!(app.actions.is_empty());
+        release_space(&ctx);
+
+        // 5. Dialog open or selecting messages -> Space MUST NEVER trigger QuickLook!
+        ctx.memory_mut(|m| m.request_focus(list_id));
+        app.dialog = Some(Dialog::Shortcuts);
+        app.actions.clear();
+        let _ = press(&mut app, &ctx, Key::Space, Modifiers::NONE);
+        assert!(app.actions.is_empty());
+        app.dialog = None;
+        release_space(&ctx);
+
+        ctx.memory_mut(|m| m.request_focus(list_id));
+        app.selection = Some((chat, vec!["doc".to_owned()]));
+        app.actions.clear();
+        let _ = press(&mut app, &ctx, Key::Space, Modifiers::NONE);
+        assert!(app.actions.is_empty());
     }
 }

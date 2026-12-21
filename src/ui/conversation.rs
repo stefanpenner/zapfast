@@ -3454,6 +3454,11 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     let mut actions = Vec::new();
     let mut anchored = false;
     // The first unread message is the count-th incoming one from the end.
+    let active_unread = app
+        .unread_divider
+        .as_ref()
+        .filter(|divider| divider.chat == chat.id && divider.count > 0)
+        .map(|divider| (divider.count, divider.placed));
     let divider = app
         .unread_divider
         .as_ref()
@@ -3463,6 +3468,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                 .map(|message| (message.id.clone(), divider.count, divider.placed))
         });
     let mut divider_placed = false;
+    let mut divider_above_viewport = false;
     let selection: Option<Vec<String>> = app
         .selection
         .as_ref()
@@ -3882,6 +3888,12 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                         };
                         let near = before + height >= viewport.top() - reach
                             && before <= viewport.bottom() + reach;
+                        if let Some((id, _, true)) = &divider
+                            && row_contains(id)
+                            && before + height < viewport.top() - 4.0
+                        {
+                            divider_above_viewport = true;
+                        }
                         let selected = selected_rows.as_ref().is_some_and(|(anchor, span)| {
                             span.contains(&index)
                                 || (drag_frame
@@ -4911,6 +4923,26 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         // Scrolling up releases stick-to-bottom.
         app.scroll_to_bottom = false;
     }
+    // Floating "Jump to unread" pill when the first unread message separator
+    // lies above the current viewport (or in older pages yet to be scrolled to).
+    let unread_pill_count = active_unread.and_then(|(count, placed)| {
+        if !placed {
+            return None;
+        }
+        let missing_above = divider.is_none() && !near_top;
+        (divider_above_viewport || missing_above).then_some(count)
+    });
+    if let Some(count) = unread_pill_count {
+        paint_jump_to_unread_pill(
+            ui,
+            &palette,
+            app.locale,
+            output.inner_rect,
+            under,
+            count,
+            &mut app.actions,
+        );
+    }
     // Show a return-to-bottom button while reading older messages.
     if !at_bottom {
         let rect = output.inner_rect;
@@ -4954,6 +4986,82 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                 false,
             );
         }
+    }
+}
+
+/// Floating capsule pill shown near the top of the conversation when unread
+/// messages sit above the viewport, jumping straight back to the first unread
+/// separator on click.
+fn paint_jump_to_unread_pill(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    locale: crate::i18n::Locale,
+    viewport: Rect,
+    under: f32,
+    count: u32,
+    actions: &mut Vec<Action>,
+) {
+    let base = crate::i18n::gettext(locale, "Jump to unread");
+    let label = if count > 1 {
+        format!("{base} · {count}")
+    } else {
+        base.into_owned()
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.clone(), theme::semibold(12.5), palette.text);
+    let pad_x = 12.0;
+    let icon_w = 14.0;
+    let gap = 6.0;
+    let width =
+        (pad_x * 2.0 + icon_w + gap + galley.size().x).min((viewport.width() - 32.0).max(96.0));
+    let height = 30.0;
+    let center = pos2(viewport.center().x, viewport.top() + under + 22.0);
+    let rect = Rect::from_center_size(center, vec2(width, height));
+    let response = ui
+        .interact(
+            rect,
+            ui.scope_id().with("jump-to-unread-pill"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let radius = CornerRadius::same(15);
+    ui.painter().add(
+        egui::epaint::Shadow {
+            offset: [0, 3],
+            blur: 10,
+            spread: 0,
+            color: palette.lift_shadow(),
+        }
+        .as_shape(rect, radius),
+    );
+    let fill = if response.hovered() {
+        palette.surface_hover
+    } else {
+        palette.overlay
+    };
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, palette.accent.gamma_multiply(0.35)),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + pad_x + icon_w * 0.5, rect.center().y),
+        Vec2::splat(icon_w),
+    );
+    theme::paint_icon(ui, Icon::ChevronUp, icon_rect, 14.0, palette.accent);
+    ui.painter().galley(
+        pos2(
+            icon_rect.right() + gap,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        palette.text,
+    );
+    if response.clicked() {
+        actions.push(Action::JumpToUnread);
     }
 }
 
@@ -8120,7 +8228,14 @@ pub(crate) fn menu_width(
     message: &Message,
 ) -> f32 {
     let quick = quick_reactions(message, reaction_emoji).len() as f32 + 1.0;
-    let labels = message_menu_labels(locale);
+    #[allow(unused_mut)]
+    let mut labels = message_menu_labels(locale);
+    #[cfg(target_os = "macos")]
+    labels.extend([
+        crate::i18n::gettext(locale, "Copy text from image").into_owned(),
+        crate::i18n::gettext(locale, "Quick Look").into_owned(),
+        crate::i18n::gettext(locale, "Share…").into_owned(),
+    ]);
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     widgets::menu_width(ui, &refs, true).max(quick * 36.0 + 12.0)
 }
@@ -8710,6 +8825,48 @@ fn context_menu(
                     )
                 {
                     actions.push(Action::CopyImage(path.clone()));
+                }
+                #[cfg(target_os = "macos")]
+                if origin == MenuOrigin::Chat
+                    && matches!(message.content, Content::Image { .. })
+                    && widgets::menu_item(
+                        ui,
+                        &palette,
+                        Some(Icon::FileText),
+                        &crate::i18n::gettext(view.locale, "Copy text from image"),
+                    )
+                {
+                    actions.push(Action::RecognizeImageText(path.clone()));
+                }
+                #[cfg(target_os = "macos")]
+                if origin == MenuOrigin::Chat
+                    && matches!(
+                        message.content,
+                        Content::Image { .. } | Content::Document { .. }
+                    )
+                    && widgets::menu_item(
+                        ui,
+                        &palette,
+                        Some(Icon::Eye),
+                        &crate::i18n::gettext(view.locale, "Quick Look"),
+                    )
+                {
+                    actions.push(Action::QuickLook(path.clone()));
+                }
+                #[cfg(target_os = "macos")]
+                if origin == MenuOrigin::Chat
+                    && widgets::menu_item(
+                        ui,
+                        &palette,
+                        Some(Icon::Forward),
+                        &crate::i18n::gettext(view.locale, "Share…"),
+                    )
+                {
+                    let pos = ui.input(|input| input.pointer.interact_pos());
+                    actions.push(Action::ShareFile {
+                        path: path.clone(),
+                        pos,
+                    });
                 }
                 if widgets::menu_item(
                     ui,
@@ -11560,13 +11717,43 @@ fn picture(
                         .data_mut(|data| data.insert_temp(pixels_id, texture.size));
                 }
                 let size = fit(texture.size);
+                let allow_drag = cfg!(target_os = "macos") && sticker.is_none() && !view.selecting;
                 let response = ui.add(
                     image
                         .fit_to_exact_size(size)
                         .corner_radius(if sticker.is_some() { 0.0 } else { radius })
-                        .sense(Sense::click()),
+                        .sense(if allow_drag {
+                            Sense::click_and_drag()
+                        } else {
+                            Sense::click()
+                        }),
                 );
                 let rect = response.rect;
+                #[cfg(target_os = "macos")]
+                if allow_drag {
+                    let drag_id = response.id.with("photo-drag-started");
+                    let has_text_selection = ui
+                        .ctx()
+                        .plugin_opt::<egui::text_selection::LabelSelectionState>()
+                        .is_some_and(|plugin| plugin.lock().has_selection());
+                    if !ui.input(|i| i.pointer.primary_down()) {
+                        ui.ctx().data_mut(|d| d.remove::<bool>(drag_id));
+                    } else if response.dragged()
+                        && !has_text_selection
+                        && !ui
+                            .ctx()
+                            .data(|d| d.get_temp::<bool>(drag_id).unwrap_or(false))
+                        && ui.input(|i| {
+                            i.pointer
+                                .press_origin()
+                                .zip(i.pointer.latest_pos())
+                                .is_some_and(|(a, b)| a.distance(b) >= 10.0)
+                        })
+                    {
+                        ui.ctx().data_mut(|d| d.insert_temp(drag_id, true));
+                        crate::macos_native::begin_file_drag(path, rect);
+                    }
+                }
                 if sticker.is_none() && ui.is_rect_visible(rect) {
                     ui.painter().rect_stroke(
                         rect,
@@ -12666,6 +12853,51 @@ fn attachment(
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(card);
+
+            #[cfg(target_os = "macos")]
+            if let Some(path) = &media.path
+                && crate::macos_native::is_pdf_document(path, &media.mime)
+            {
+                let ppp = ui.ctx().pixels_per_point().clamp(1.0, 4.0);
+                let max_edge = ((card * ppp).ceil() as u32).clamp(240, 960);
+                let uri = crate::bounded_image::pdf_thumb_uri(path, max_edge);
+                crate::image_cache::touch(ui.ctx(), &uri);
+                if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                    egui::Image::new(uri.clone()).load_for_size(ui.ctx(), vec2(card, 180.0))
+                {
+                    let aspect = (texture.size.y / texture.size.x.max(1.0)).clamp(0.45, 0.72);
+                    let preview_h = (card * aspect).clamp(96.0, 176.0);
+                    let (preview_rect, _) =
+                        ui.allocate_exact_size(vec2(card, preview_h), Sense::hover());
+                    if ui.is_rect_visible(preview_rect) {
+                        let thumb_radius = CornerRadius::same(6);
+                        ui.painter()
+                            .rect_filled(preview_rect, thumb_radius, Color32::WHITE);
+                        // Show top of page 1 (crop from top, like Apple Messages / WhatsApp).
+                        let src_aspect = texture.size.y / texture.size.x.max(1.0);
+                        let dst_aspect = preview_rect.height() / preview_rect.width().max(1.0);
+                        let v_max = (dst_aspect / src_aspect.max(1e-3)).clamp(0.1, 1.0);
+                        ui.painter().add(
+                            egui::epaint::RectShape::filled(
+                                preview_rect,
+                                thumb_radius,
+                                Color32::WHITE,
+                            )
+                            .with_texture(
+                                texture.id,
+                                Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, v_max)),
+                            ),
+                        );
+                        ui.painter().rect_stroke(
+                            preview_rect,
+                            thumb_radius,
+                            photo_border(&palette),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    ui.add_space(6.0);
+                }
+            }
 
             let disc = |ui: &mut egui::Ui| {
                 let (disc, _) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::hover());
@@ -16479,6 +16711,83 @@ mod reaction_tests {
         let labels = message_menu_labels(crate::i18n::Locale::German);
         assert!(labels.iter().any(|label| label == "Markierung entfernen"));
         assert!(labels.iter().any(|label| label == "Markieren"));
+    }
+
+    #[test]
+    fn jump_to_unread_pill_resets_divider_and_requests_older_pages_when_needed() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = crate::paths::AppDirs::under(root.path());
+        let (mut app, _) = crate::app::App::headless(dirs, crate::settings::Settings::default());
+        let ctx = egui::Context::default();
+        let chat_id = "alice@s.whatsapp.net".to_owned();
+        let mut chat = Chat::new(chat_id.clone(), "Alice".to_owned());
+        chat.unread = 20;
+        app.chats.push(chat);
+        let mut messages = Vec::new();
+        for i in 0..25 {
+            messages.push(Message {
+                id: format!("m{i}"),
+                chat: chat_id.clone(),
+                sender: chat_id.clone(),
+                sender_name: Some("Alice".to_owned()),
+                from_me: false,
+                timestamp: 1_700_000_000 + i as i64,
+                content: Content::Text {
+                    text: format!("msg {i}"),
+                    preview: None,
+                },
+                status: Delivery::None,
+                delivered_at: None,
+                read_at: None,
+                quoted: None,
+                reactions: Vec::new(),
+                edited: false,
+                mentions: Vec::new(),
+                forwarded: false,
+                thumbnail: None,
+                history_order: None,
+            });
+        }
+        app.conversations.insert(
+            chat_id.clone(),
+            crate::app::Conversation {
+                messages: messages.into(),
+                complete: true,
+                ..Default::default()
+            },
+        );
+        app.open_chat = Some(chat_id.clone());
+        app.unread_divider = Some(crate::app::UnreadDivider {
+            chat: chat_id.clone(),
+            count: 20,
+            placed: true,
+        });
+        app.scroll_to_bottom = true;
+
+        // Clicking JumpToUnread resets divider placement and releases stick-to-bottom.
+        app.actions.push(Action::JumpToUnread);
+        app.background_frame(&ctx);
+        let divider = app.unread_divider.as_ref().expect("divider stays active");
+        assert!(!divider.placed);
+        assert!(!app.scroll_to_bottom);
+
+        // When unread count exceeds loaded incoming messages (e.g. 500 unreads),
+        // JumpToUnread also resets placement and asks for older history.
+        app.unread_divider = Some(crate::app::UnreadDivider {
+            chat: chat_id.clone(),
+            count: 500,
+            placed: true,
+        });
+        app.actions.push(Action::JumpToUnread);
+        app.background_frame(&ctx);
+        assert!(!app.unread_divider.as_ref().unwrap().placed);
+
+        // Switching to another chat with 0 unreads clears the unread divider.
+        let other = "bob@s.whatsapp.net".to_owned();
+        app.chats.push(Chat::new(other.clone(), "Bob".to_owned()));
+        app.actions.push(Action::OpenChat(other));
+        app.background_frame(&ctx);
+        assert!(app.unread_divider.is_none());
     }
 }
 
