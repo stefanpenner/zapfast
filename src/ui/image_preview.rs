@@ -43,7 +43,7 @@ const SWIPE_COOLDOWN: f64 = 0.28;
 /// Idle window after which a partial swipe accumulator resets.
 const SWIPE_IDLE_RESET: f64 = 0.18;
 
-/// Frosted theater chrome colors for the full-window media viewer.
+/// Opaque theater chrome colors for the full-window media viewer.
 struct TheaterChrome {
     backdrop: Color32,
     bar_fill: Color32,
@@ -54,28 +54,18 @@ struct TheaterChrome {
 fn theater_chrome(palette: &theme::Palette) -> TheaterChrome {
     if palette.dark {
         TheaterChrome {
-            backdrop: Color32::from_rgba_unmultiplied(11, 16, 20, 242),
-            bar_fill: Color32::from_rgba_unmultiplied(18, 25, 31, 218),
+            backdrop: Color32::from_rgb(11, 16, 20),
+            bar_fill: Color32::from_rgb(18, 25, 31),
             title_fade: Color32::from_rgb(18, 25, 31),
             hairline: Stroke::new(1.0, Color32::from_white_alpha(16)),
         }
     } else {
         TheaterChrome {
-            backdrop: Color32::from_rgba_unmultiplied(244, 246, 248, 244),
-            bar_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 228),
+            backdrop: Color32::from_rgb(245, 247, 249),
+            bar_fill: Color32::WHITE,
             title_fade: Color32::WHITE,
             hairline: Stroke::new(1.0, Color32::from_black_alpha(18)),
         }
-    }
-}
-
-/// Converts a texture's physical pixel dimensions into logical UI points so
-/// 100% zoom is true 1:1 physical pixels on HiDPI / Retina displays.
-fn logical_pixels(physical: Vec2, ppp: f32) -> Vec2 {
-    if ppp.is_finite() && ppp > 0.0 {
-        physical / ppp
-    } else {
-        physical
     }
 }
 
@@ -1153,7 +1143,9 @@ fn snap_preview_rect(rect: Rect, preview: &PreviewState, ppp: f32) -> Rect {
             },
         );
         Rect::from_min_size(min, size)
-    } else if (preview.zoom() - 1.0).abs() < 1e-4 {
+    } else if (preview.zoom() - 1.0).abs() < 1e-4
+        || (ppp > 1.0 && (preview.zoom() - 1.0 / ppp).abs() < 1e-4)
+    {
         let min = pos2(snap(rect.min.x), snap(rect.min.y));
         Rect::from_min_size(min, rect.size())
     } else {
@@ -1190,8 +1182,7 @@ fn paint_loading_placeholder(
             egui::Image::new(scaled_uri.clone()).load_for_size(ui.ctx(), canvas)
     {
         crate::image_cache::touch(ui.ctx(), &scaled_uri);
-        let logical = logical_pixels(texture.size, ppp);
-        let size = display_size(logical, canvas, preview.is_fit(), preview.zoom());
+        let size = display_size(texture.size, canvas, preview.is_fit(), preview.zoom());
         let rect = snap_preview_rect(Rect::from_center_size(stage.center(), size), preview, ppp);
         ui.painter()
             .image(texture.id, rect, full_uv, egui::Color32::WHITE);
@@ -1211,12 +1202,7 @@ fn paint_loading_placeholder(
             crate::image_cache::touch(ui.ctx(), &uri);
             let rect = match declared_size {
                 Some(original) => {
-                    let size = display_size(
-                        logical_pixels(original, ppp),
-                        canvas,
-                        preview.is_fit(),
-                        preview.zoom(),
-                    );
+                    let size = display_size(original, canvas, preview.is_fit(), preview.zoom());
                     Rect::from_center_size(stage.center(), size)
                 }
                 None => fit_within(texture.size, stage),
@@ -1237,7 +1223,7 @@ fn paint_loading_placeholder(
                 .load_for_size(ui.ctx(), canvas)
     {
         crate::image_cache::touch(ui.ctx(), prev_uri);
-        let size = display_size(logical_pixels(texture.size, ppp), canvas, true, 1.0);
+        let size = display_size(texture.size, canvas, true, 1.0);
         let rect = snap_preview_rect(Rect::from_center_size(stage.center(), size), preview, ppp);
         ui.painter()
             .image(texture.id, rect, full_uv, egui::Color32::WHITE);
@@ -1296,13 +1282,13 @@ fn still(
             let current_uri = crate::util::image_uri(path);
             preview.set_held_photo(current_uri.clone());
             let ppp = ui.ctx().pixels_per_point();
-            let logical_size = logical_pixels(texture.size, ppp);
-            let fitted_size = display_size(logical_size, canvas, true, 1.0);
-            if logical_size.x > 0.0 {
-                preview.set_fit_scale(fitted_size.x / logical_size.x);
+            let base_size = texture.size;
+            let fitted_size = display_size(base_size, canvas, true, 1.0);
+            if base_size.x > 0.0 {
+                preview.set_fit_scale(fitted_size.x / base_size.x);
             }
             let target_scale = preview.scale();
-            let target_size = display_size(logical_size, canvas, preview.is_fit(), preview.zoom());
+            let target_size = display_size(base_size, canvas, preview.is_fit(), preview.zoom());
             let item_key = (
                 chat.to_owned(),
                 message.to_owned(),
@@ -1326,7 +1312,7 @@ fn still(
             let scroll_id = ui.make_persistent_id(egui::IdSalt::new("image-preview-scroll"));
             let trackpad = app.scrolling.from_trackpad();
             let pending_offset = crate::ui::widgets::take_scroll_offset(ui.ctx(), scroll_id);
-            let prev_drawn_size = logical_size * zstate.drawn_scale;
+            let prev_drawn_size = base_size * zstate.drawn_scale;
             let current_offset = pending_offset.unwrap_or_else(|| {
                 let raw = egui::scroll_area::State::load(ui.ctx(), scroll_id)
                     .map(|state| state.clamped_offset())
@@ -1347,7 +1333,7 @@ fn still(
                 let before_size = prev_drawn_size;
                 preview.zoom_by(factor);
                 let new_scale = preview.scale();
-                let new_size = display_size(logical_size, canvas, preview.is_fit(), preview.zoom());
+                let new_size = display_size(base_size, canvas, preview.is_fit(), preview.zoom());
                 let anchored = crate::image_preview::anchored_offset(
                     canvas,
                     before_size,
@@ -1390,8 +1376,8 @@ fn still(
                     let raw_t = ((now - anim.start_time) / anim.duration).clamp(0.0, 1.0) as f32;
                     let ease = 1.0 - (1.0 - raw_t).powi(3);
                     let cur_scale = anim.from_scale + (anim.to_scale - anim.from_scale) * ease;
-                    let from_size = logical_size * anim.from_scale;
-                    let cur_size = logical_size * cur_scale;
+                    let from_size = base_size * anim.from_scale;
+                    let cur_size = base_size * cur_scale;
                     let cur_target = anim.from_point + (anim.to_point - anim.from_point) * ease;
                     let cur_offset = crate::image_preview::anchored_offset(
                         canvas,
@@ -1501,17 +1487,24 @@ fn still(
             });
             let (picture, double_clicked) = output.inner;
             // A double click smoothly toggles between fitting the window and
-            // 1:1 physical pixels (or 2x for small photos that already fit at
-            // 1:1), gliding the clicked point to the middle of the stage.
+            // zooming in: crisp 1:1 physical pixels for high-resolution HD
+            // photos, 100% for medium photos, or 2x when the photo already
+            // fills the stage near 100%, gliding the clicked point to center.
             if let Some(pos) = double_clicked {
                 let from_scale = zstate.drawn_scale;
                 let from_offset = output.state.clamped_offset();
                 if preview.is_fit() {
-                    let target_zoom = if preview.scale() >= 0.99 { 2.0 } else { 1.0 };
-                    if target_zoom > 1.0 {
-                        preview.set_zoom(target_zoom);
+                    let one_to_one = if ppp.is_finite() && ppp > 1.0 {
+                        1.0 / ppp
                     } else {
+                        1.0
+                    };
+                    if preview.scale() < one_to_one * 0.85 {
+                        preview.set_zoom(one_to_one);
+                    } else if preview.scale() < 0.85 {
                         preview.actual_size();
+                    } else {
+                        preview.set_zoom((preview.scale() * 2.0).min(4.0));
                     }
                 } else {
                     preview.fit();
@@ -3525,21 +3518,15 @@ mod tests {
     }
 
     #[test]
-    fn retina_logical_pixels_maps_100_percent_to_physical_pixels() {
-        // A 600x400 physical photo on a 2x Retina display is 300x200 logical pts:
-        // fitting into an 800x600 canvas must never upscale it to 600x400 pts (1200x800 px).
-        let logical = logical_pixels(vec2(600.0, 400.0), 2.0);
-        assert_eq!(logical, vec2(300.0, 200.0));
-        assert_eq!(
-            display_size(logical, vec2(800.0, 600.0), true, 1.0),
-            vec2(300.0, 200.0)
-        );
-        assert_eq!(
-            display_size(logical, vec2(800.0, 600.0), false, 1.0),
-            vec2(300.0, 200.0)
-        );
-        // At 1x scale, logical pixels equal physical pixels.
-        assert_eq!(logical_pixels(vec2(600.0, 400.0), 1.0), vec2(600.0, 400.0));
+    fn theater_chrome_is_opaque_so_chat_content_never_bleeds_through() {
+        for palette in [
+            crate::theme::Palette::dark(),
+            crate::theme::Palette::light(),
+        ] {
+            let chrome = theater_chrome(&palette);
+            assert_eq!(chrome.backdrop.a(), 255);
+            assert_eq!(chrome.bar_fill.a(), 255);
+        }
     }
 
     #[test]
@@ -3557,16 +3544,21 @@ mod tests {
             Rect::from_min_size(pos2(10.0, 21.0), vec2(100.0, 81.0))
         );
 
-        // 1:1 original size snaps origin to physical pixels while keeping exact size.
+        // 1:1 original size and Retina physical 1:1 (1/ppp) both snap origin.
         preview.actual_size();
         let exact = Rect::from_min_size(pos2(10.3, 20.7), vec2(100.0, 80.0));
         assert_eq!(
             snap_preview_rect(exact, &preview, 2.0),
             Rect::from_min_size(pos2(10.5, 20.5), vec2(100.0, 80.0))
         );
+        preview.set_zoom(0.5);
+        assert_eq!(
+            snap_preview_rect(exact, &preview, 2.0),
+            Rect::from_min_size(pos2(10.5, 20.5), vec2(100.0, 80.0))
+        );
 
         // Zoomed away from 1:1 is not snapped.
-        preview.zoom_in();
+        preview.set_zoom(1.25);
         assert_eq!(snap_preview_rect(exact, &preview, 2.0), exact);
 
         // Non-positive or non-finite pixel scales leave the rect untouched.
