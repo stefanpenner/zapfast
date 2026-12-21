@@ -1259,6 +1259,18 @@ pub struct App {
     /// On-device Vision OCR results returned from background worker threads.
     ocr_tx: std::sync::mpsc::Sender<Result<String, String>>,
     ocr_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+    /// In-memory on-device voice-note transcripts, scoped by
+    /// `(AccountId, ChatId, MessageId)` and never persisted unencrypted.
+    pub voice_transcripts: crate::voice_transcript::TranscriptCache,
+    /// On-device Apple Speech transcription results from background worker threads.
+    voice_transcript_tx: std::sync::mpsc::Sender<(
+        crate::voice_transcript::TranscriptKey,
+        Result<String, crate::macos_speech::SpeechError>,
+    )>,
+    voice_transcript_rx: std::sync::mpsc::Receiver<(
+        crate::voice_transcript::TranscriptKey,
+        Result<String, crate::macos_speech::SpeechError>,
+    )>,
     /// The desktop portal's light or dark preference, which winit does not
     /// report on Linux. Tests and demo runs read none.
     #[cfg(target_os = "linux")]
@@ -1929,6 +1941,7 @@ impl App {
         // With a password set, ZapFast starts locked.
         let app_lock = crate::app_lock::AppLock::new(settings.app_lock_hash.is_some());
         let (ocr_tx, ocr_rx) = std::sync::mpsc::channel();
+        let (voice_transcript_tx, voice_transcript_rx) = std::sync::mpsc::channel();
         let tray_lockable = settings.app_lock_hash.is_some();
         let mut app = Self {
             dirs,
@@ -2180,6 +2193,9 @@ impl App {
             macos_power: None,
             ocr_tx,
             ocr_rx,
+            voice_transcripts: crate::voice_transcript::TranscriptCache::new(),
+            voice_transcript_tx,
+            voice_transcript_rx,
             #[cfg(target_os = "linux")]
             system_appearance: None,
             #[cfg(test)]
@@ -2574,6 +2590,7 @@ impl App {
         // The backend ends its call on the way out; the surface goes with it.
         let removed = self.accounts[index].id.clone();
         self.forget_call_of(&removed);
+        self.voice_transcripts.clear_account(&removed);
         let dirs = self.accounts[index].dirs.clone();
         // The key outlives the archive only by mistake: forget it once the
         // archive is gone, never before.
@@ -2922,6 +2939,26 @@ impl App {
     #[cfg(not(any(target_os = "linux", windows)))]
     fn panel_is_dark(&self) -> Option<bool> {
         None
+    }
+
+    fn drain_voice_transcripts(&mut self) {
+        while let Ok((key, result)) = self.voice_transcript_rx.try_recv() {
+            if !self
+                .accounts
+                .iter()
+                .any(|account| account.id == key.account)
+            {
+                continue;
+            }
+            match result {
+                Ok(text) => self.voice_transcripts.finish_ready(key, text),
+                Err(error) => {
+                    log::debug!("voice transcription failed: {error}");
+                    self.voice_transcripts
+                        .finish_failed(key, error.user_message());
+                }
+            }
+        }
     }
 
     fn handle_control_commands(&mut self) {
@@ -6418,6 +6455,7 @@ impl App {
                 self.poll_creating = false;
                 self.poll_draft = Default::default();
                 self.notifications.clear_account(&account);
+                self.voice_transcripts.clear_account(&account);
                 self.chats.clear();
                 self.conversations.clear();
                 self.contacts.clear();
@@ -9962,6 +10000,76 @@ impl App {
                         waker.wake();
                     });
             }
+            Action::TranscribeVoice {
+                chat,
+                message,
+                path,
+            } => {
+                let locked = self.app_lock.is_locked()
+                    || self
+                        .chat(&chat)
+                        .is_some_and(|chat| chat.locked && !self.locked_folder_open());
+                if locked {
+                    return;
+                }
+                let key = crate::voice_transcript::TranscriptKey::new(
+                    self.account().id.clone(),
+                    chat,
+                    message,
+                );
+                if !path.is_file() {
+                    self.voice_transcripts.finish_failed(
+                        key,
+                        crate::macos_speech::SpeechError::UnreadableAudio(
+                            "audio file is missing".to_owned(),
+                        )
+                        .user_message(),
+                    );
+                    return;
+                }
+                if !crate::macos_speech::is_supported() {
+                    self.voice_transcripts.finish_failed(
+                        key,
+                        crate::macos_speech::SpeechError::Unavailable.user_message(),
+                    );
+                    return;
+                }
+                if !self.voice_transcripts.start_pending(key.clone()) {
+                    return;
+                }
+                let job_key = key.clone();
+                let tx = self.voice_transcript_tx.clone();
+                let ctx_clone = ctx.clone();
+                let waker = self.waker.clone();
+                let spawned = std::thread::Builder::new()
+                    .name("zapfast-speech".to_owned())
+                    .spawn(move || {
+                        let result = crate::macos_speech::transcribe_audio_file(&path);
+                        let _ = tx.send((job_key, result));
+                        ctx_clone.request_repaint();
+                        waker.wake();
+                    });
+                if let Err(error) = spawned {
+                    log::warn!("could not start voice transcription thread: {error}");
+                    self.voice_transcripts.finish_failed(
+                        key,
+                        crate::macos_speech::SpeechError::RecognitionFailed(String::new())
+                            .user_message(),
+                    );
+                }
+            }
+            Action::ToggleVoiceTranscript { chat, message } => {
+                let locked = self.app_lock.is_locked()
+                    || self
+                        .chat(&chat)
+                        .is_some_and(|chat| chat.locked && !self.locked_folder_open());
+                if locked {
+                    return;
+                }
+                let account = self.account().id.clone();
+                self.voice_transcripts
+                    .toggle_collapsed(&account, &chat, &message);
+            }
             Action::ShareFile { path, pos } => {
                 let locked = self.app_lock.is_locked()
                     || self
@@ -12688,6 +12796,7 @@ impl App {
                 }
             }
         }
+        self.drain_voice_transcripts();
         self.report_presence();
         self.handle_power();
         self.track_focus(ctx, Instant::now());
@@ -32155,5 +32264,86 @@ mod app_lock_tests {
         assert!(!actions.contains(&Action::FocusComposer));
         let mut app = app_with(settings(None));
         assert!(!press(&mut app).contains(&Action::LockApp));
+    }
+
+    #[test]
+    fn voice_transcripts_respect_lock_toggle_drain_and_logout() {
+        use crate::voice_transcript::{TranscriptKey, TranscriptState};
+
+        let ctx = egui::Context::default();
+        let mut app = unlocked_app();
+        let account = app.account().id.clone();
+        let chat: ChatId = "alice@s.whatsapp.net".to_owned();
+        let key = TranscriptKey::new(account.clone(), chat.clone(), "v1".to_owned());
+
+        // Background delivery populates Ready state for the active account.
+        app.voice_transcript_tx
+            .send((key.clone(), Ok("Meet at five".to_owned())))
+            .expect("sends result");
+        app.drain_voice_transcripts();
+        assert_eq!(
+            app.voice_transcripts.get(&account, &chat, "v1"),
+            Some(&TranscriptState::Ready {
+                text: "Meet at five".to_owned(),
+                collapsed: false,
+            })
+        );
+
+        // ToggleVoiceTranscript collapses and expands the cached transcript.
+        app.apply(
+            Action::ToggleVoiceTranscript {
+                chat: chat.clone(),
+                message: "v1".to_owned(),
+            },
+            &ctx,
+        );
+        assert_eq!(
+            app.voice_transcripts.get(&account, &chat, "v1"),
+            Some(&TranscriptState::Ready {
+                text: "Meet at five".to_owned(),
+                collapsed: true,
+            })
+        );
+
+        // Results for a removed/unknown account are dropped on arrival.
+        let ghost = AccountId::from("99");
+        let ghost_key = TranscriptKey::new(ghost.clone(), chat.clone(), "v2".to_owned());
+        app.voice_transcript_tx
+            .send((ghost_key, Ok("Should not land".to_owned())))
+            .expect("sends stale result");
+        app.drain_voice_transcripts();
+        assert_eq!(app.voice_transcripts.get(&ghost, &chat, "v2"), None);
+
+        // Missing file records a clean local error without spawning.
+        app.apply(
+            Action::TranscribeVoice {
+                chat: chat.clone(),
+                message: "v3".to_owned(),
+                path: PathBuf::from("/nonexistent/zapfast-missing-voice.ogg"),
+            },
+            &ctx,
+        );
+        assert!(matches!(
+            app.voice_transcripts.get(&account, &chat, "v3"),
+            Some(TranscriptState::Failed(_))
+        ));
+
+        // Unlinking clears every cached transcript for that account.
+        app.handle_link(LinkStatus::LoggedOut, true);
+        assert_eq!(app.voice_transcripts.get(&account, &chat, "v1"), None);
+        assert_eq!(app.voice_transcripts.get(&account, &chat, "v3"), None);
+
+        // While app-locked, TranscribeVoice is blocked.
+        let mut locked = app_with(settings(Some(PASSWORD)));
+        let locked_acc = locked.account().id.clone();
+        locked.apply(
+            Action::TranscribeVoice {
+                chat: chat.clone(),
+                message: "v4".to_owned(),
+                path: PathBuf::from("/nonexistent/zapfast-locked-voice.ogg"),
+            },
+            &ctx,
+        );
+        assert_eq!(locked.voice_transcripts.get(&locked_acc, &chat, "v4"), None);
     }
 }

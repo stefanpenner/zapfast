@@ -1249,7 +1249,7 @@ impl Reorder {
 
 /// How many quarter turns clockwise a track's matrix rotates the picture.
 /// The matrix is `[a b; c d]` in 16.16 fixed point.
-fn quarter_turns(a: i32, b: i32, c: i32, d: i32) -> u8 {
+pub(crate) fn quarter_turns(a: i32, b: i32, c: i32, d: i32) -> u8 {
     match (a.signum(), b.signum(), c.signum(), d.signum()) {
         (0, 1, -1, 0) => 1,
         (-1, 0, 0, -1) => 2,
@@ -1268,6 +1268,294 @@ fn fitted(width: u32, height: u32, max_side: u32) -> (u32, u32) {
         (u64::from(width) * u64::from(max_side) / u64::from(longest)).max(1) as u32,
         (u64::from(height) * u64::from(max_side) / u64::from(longest)).max(1) as u32,
     )
+}
+
+/// HEVC (`hvc1` or `hev1`) visual sample entry parsed directly from an MP4's
+/// `moov -> trak -> mdia -> minf -> stbl -> stsd -> hvcC` boxes.
+///
+/// Apple/iPhone HEVC MP4s use the `hvc1` sample entry fourcc (and frequently
+/// place `pasp`/`colr`/`fiel` boxes before `hvcC`), which `mp4-rust` skips when
+/// reading `stsd`. Extracting it directly lets both playback and outgoing
+/// thumbnail generation decode `hvc1` streams via VideoToolbox on macOS and
+/// recover coded dimensions on every platform.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HevcSampleEntry {
+    pub width: u16,
+    pub height: u16,
+    pub vps: Vec<u8>,
+    pub sps: Vec<u8>,
+    pub pps: Vec<u8>,
+    pub length_size: usize,
+}
+
+#[cfg(target_os = "macos")]
+impl HevcSampleEntry {
+    pub(crate) fn to_codec(&self) -> crate::macos_video::Codec {
+        crate::macos_video::Codec::Hevc {
+            vps: self.vps.clone(),
+            sps: self.sps.clone(),
+            pps: self.pps.clone(),
+        }
+    }
+}
+
+/// Scans an MP4 stream's `moov` box for an HEVC (`hvc1` or `hev1`) video track
+/// and returns its `(track_id, HevcSampleEntry)`. Skips non-container boxes
+/// (including `mdat`) via seeking without reading media payloads.
+pub(crate) fn find_hevc_sample_entry<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    size: u64,
+    wanted_track_id: Option<u32>,
+) -> Option<(u32, HevcSampleEntry)> {
+    const MAX_BOX_STEPS: usize = 256;
+    const MAX_HVCC_BYTES: u64 = 64 * 1024;
+    const VISUAL_SAMPLE_ENTRY_HEADER: u64 = 78;
+
+    fn read_box_header<R: std::io::Read + std::io::Seek>(
+        reader: &mut R,
+        pos: u64,
+        parent_end: u64,
+    ) -> Option<([u8; 4], u64, u64)> {
+        if pos.checked_add(8)? > parent_end {
+            return None;
+        }
+        reader.seek(std::io::SeekFrom::Start(pos)).ok()?;
+        let mut hdr = [0u8; 8];
+        reader.read_exact(&mut hdr).ok()?;
+        let size32 = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let fourcc = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        let (payload_start, box_end) = match size32 {
+            0 => (pos + 8, parent_end),
+            1 => {
+                if pos.checked_add(16)? > parent_end {
+                    return None;
+                }
+                let mut ext = [0u8; 8];
+                reader.read_exact(&mut ext).ok()?;
+                let size64 = u64::from_be_bytes(ext);
+                if size64 < 16 {
+                    return None;
+                }
+                let end = pos.checked_add(size64)?;
+                if end > parent_end {
+                    return None;
+                }
+                (pos + 16, end)
+            }
+            n => {
+                let sz = u64::from(n);
+                if sz < 8 {
+                    return None;
+                }
+                let end = pos.checked_add(sz)?;
+                if end > parent_end {
+                    return None;
+                }
+                (pos + 8, end)
+            }
+        };
+        (box_end > pos).then_some((fourcc, payload_start, box_end))
+    }
+
+    fn find_child_box<R: std::io::Read + std::io::Seek>(
+        reader: &mut R,
+        start: u64,
+        end: u64,
+        target: [u8; 4],
+    ) -> Option<(u64, u64)> {
+        let mut pos = start;
+        for _ in 0..MAX_BOX_STEPS {
+            if pos >= end {
+                break;
+            }
+            let (fourcc, payload_start, box_end) = read_box_header(reader, pos, end)?;
+            if fourcc == target {
+                return Some((payload_start, box_end));
+            }
+            pos = box_end;
+        }
+        None
+    }
+
+    fn read_tkhd_track_id<R: std::io::Read + std::io::Seek>(
+        reader: &mut R,
+        start: u64,
+        end: u64,
+    ) -> Option<u32> {
+        let available = end.checked_sub(start)?;
+        if available < 16 {
+            return None;
+        }
+        let to_read = available.min(24) as usize;
+        let mut buf = [0u8; 24];
+        reader.seek(std::io::SeekFrom::Start(start)).ok()?;
+        reader.read_exact(&mut buf[..to_read]).ok()?;
+        match buf[0] {
+            0 => Some(u32::from_be_bytes([buf[12], buf[13], buf[14], buf[15]])),
+            1 if to_read >= 24 => Some(u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]])),
+            _ => None,
+        }
+    }
+
+    struct HvccParams {
+        vps: Vec<u8>,
+        sps: Vec<u8>,
+        pps: Vec<u8>,
+        length_size: usize,
+    }
+
+    fn parse_hvcc(payload: &[u8]) -> Option<HvccParams> {
+        const NAL_VPS: u8 = 32;
+        const NAL_SPS: u8 = 33;
+        const NAL_PPS: u8 = 34;
+
+        if payload.len() < 23 {
+            return None;
+        }
+        let length_size = usize::from(payload[21] & 0x03) + 1;
+        if !matches!(length_size, 1 | 2 | 4) {
+            return None;
+        }
+        let num_arrays = usize::from(payload[22]);
+        let mut pos = 23usize;
+        let mut vps = None;
+        let mut sps = None;
+        let mut pps = None;
+        for _ in 0..num_arrays {
+            if pos.checked_add(3)? > payload.len() {
+                return None;
+            }
+            let nal_type = payload[pos] & 0x3F;
+            let num_nalus = usize::from(u16::from_be_bytes([payload[pos + 1], payload[pos + 2]]));
+            pos += 3;
+            for _ in 0..num_nalus {
+                if pos.checked_add(2)? > payload.len() {
+                    return None;
+                }
+                let nalu_len = usize::from(u16::from_be_bytes([payload[pos], payload[pos + 1]]));
+                pos += 2;
+                let nalu_end = pos.checked_add(nalu_len)?;
+                if nalu_end > payload.len() {
+                    return None;
+                }
+                if nalu_len > 0 {
+                    match nal_type {
+                        NAL_VPS if vps.is_none() => vps = Some(payload[pos..nalu_end].to_vec()),
+                        NAL_SPS if sps.is_none() => sps = Some(payload[pos..nalu_end].to_vec()),
+                        NAL_PPS if pps.is_none() => pps = Some(payload[pos..nalu_end].to_vec()),
+                        _ => {}
+                    }
+                }
+                pos = nalu_end;
+            }
+        }
+        Some(HvccParams {
+            vps: vps?,
+            sps: sps?,
+            pps: pps?,
+            length_size,
+        })
+    }
+
+    fn parse_stsd_hevc<R: std::io::Read + std::io::Seek>(
+        reader: &mut R,
+        stsd_start: u64,
+        stsd_end: u64,
+    ) -> Option<HevcSampleEntry> {
+        if stsd_start.checked_add(8)? > stsd_end {
+            return None;
+        }
+        reader.seek(std::io::SeekFrom::Start(stsd_start + 4)).ok()?;
+        let mut count_bytes = [0u8; 4];
+        reader.read_exact(&mut count_bytes).ok()?;
+        let entry_count = u32::from_be_bytes(count_bytes).min(16);
+        let mut pos = stsd_start + 8;
+        for _ in 0..entry_count {
+            if pos >= stsd_end {
+                break;
+            }
+            let (fourcc, entry_start, entry_end) = read_box_header(reader, pos, stsd_end)?;
+            pos = entry_end;
+            if fourcc != *b"hvc1" && fourcc != *b"hev1" {
+                continue;
+            }
+            let children_start = entry_start.checked_add(VISUAL_SAMPLE_ENTRY_HEADER)?;
+            if children_start > entry_end {
+                continue;
+            }
+            reader
+                .seek(std::io::SeekFrom::Start(entry_start + 24))
+                .ok()?;
+            let mut dims = [0u8; 4];
+            reader.read_exact(&mut dims).ok()?;
+            let width = u16::from_be_bytes([dims[0], dims[1]]);
+            let height = u16::from_be_bytes([dims[2], dims[3]]);
+
+            let (hvcc_start, hvcc_end) =
+                find_child_box(reader, children_start, entry_end, *b"hvcC")?;
+            let hvcc_len = hvcc_end.checked_sub(hvcc_start)?;
+            if hvcc_len > MAX_HVCC_BYTES {
+                return None;
+            }
+            let mut hvcc_payload = vec![0u8; hvcc_len as usize];
+            reader.seek(std::io::SeekFrom::Start(hvcc_start)).ok()?;
+            reader.read_exact(&mut hvcc_payload).ok()?;
+            let params = parse_hvcc(&hvcc_payload)?;
+            return Some(HevcSampleEntry {
+                width,
+                height,
+                vps: params.vps,
+                sps: params.sps,
+                pps: params.pps,
+                length_size: params.length_size,
+            });
+        }
+        None
+    }
+
+    let (moov_start, moov_end) = find_child_box(reader, 0, size, *b"moov")?;
+    let mut pos = moov_start;
+    for _ in 0..MAX_BOX_STEPS {
+        if pos >= moov_end {
+            break;
+        }
+        let (fourcc, trak_start, trak_end) = read_box_header(reader, pos, moov_end)?;
+        pos = trak_end;
+        if fourcc != *b"trak" {
+            continue;
+        }
+        let Some((tkhd_start, tkhd_end)) = find_child_box(reader, trak_start, trak_end, *b"tkhd")
+        else {
+            continue;
+        };
+        let Some(track_id) = read_tkhd_track_id(reader, tkhd_start, tkhd_end) else {
+            continue;
+        };
+        if wanted_track_id.is_some_and(|wanted| wanted != track_id) {
+            continue;
+        }
+        let Some((mdia_start, mdia_end)) = find_child_box(reader, trak_start, trak_end, *b"mdia")
+        else {
+            continue;
+        };
+        let Some((minf_start, minf_end)) = find_child_box(reader, mdia_start, mdia_end, *b"minf")
+        else {
+            continue;
+        };
+        let Some((stbl_start, stbl_end)) = find_child_box(reader, minf_start, minf_end, *b"stbl")
+        else {
+            continue;
+        };
+        let Some((stsd_start, stsd_end)) = find_child_box(reader, stbl_start, stbl_end, *b"stsd")
+        else {
+            continue;
+        };
+        if let Some(entry) = parse_stsd_hevc(reader, stsd_start, stsd_end) {
+            return Some((track_id, entry));
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -1339,8 +1627,19 @@ fn decode(
     frames: &SyncSender<Delivery>,
     waker: &Waker,
 ) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+    #[cfg(not(target_os = "macos"))]
     let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
     let size = file.metadata().map_err(|error| error.to_string())?.len();
+    #[cfg(target_os = "macos")]
+    let hevc_entry = {
+        use std::io::Seek as _;
+        let entry = find_hevc_sample_entry(&mut file, size, None);
+        file.seek(std::io::SeekFrom::Start(0))
+            .map_err(|error| error.to_string())?;
+        entry
+    };
     let mut mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size)
         .map_err(|error| format!("not a readable MP4: {error}"))?;
     let (track_id, count, timeline, turns, avc_params) = {
@@ -1349,18 +1648,25 @@ fn decode(
             .values()
             .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))
             .ok_or("no video track")?;
-        let media_type = track.media_type().map_err(|error| error.to_string())?;
+        let media_type = track.media_type().ok();
         #[cfg(target_os = "macos")]
-        let supported = matches!(media_type, mp4::MediaType::H264 | mp4::MediaType::H265);
+        let is_hvc1 = hevc_entry
+            .as_ref()
+            .is_some_and(|(id, _)| *id == track.track_id());
+        #[cfg(target_os = "macos")]
+        let supported = matches!(
+            media_type,
+            Some(mp4::MediaType::H264 | mp4::MediaType::H265)
+        ) || is_hvc1;
         #[cfg(not(target_os = "macos"))]
-        let supported = media_type == mp4::MediaType::H264;
+        let supported = media_type == Some(mp4::MediaType::H264);
         if !supported {
             #[cfg(target_os = "macos")]
             return Err("not H.264 or HEVC".to_owned());
             #[cfg(not(target_os = "macos"))]
             return Err("not H.264".to_owned());
         }
-        let avc_params = if media_type == mp4::MediaType::H264 {
+        let avc_params = if media_type == Some(mp4::MediaType::H264) {
             Some((
                 track
                     .sequence_parameter_set()
@@ -1390,7 +1696,13 @@ fn decode(
             .tracks()
             .values()
             .find(|track| track.track_id() == track_id)
-            .and_then(track_hw_codec);
+            .and_then(track_hw_codec)
+            .or_else(|| {
+                hevc_entry
+                    .as_ref()
+                    .filter(|(id, _)| *id == track_id)
+                    .map(|(_, entry)| (entry.to_codec(), entry.length_size))
+            });
         let hw_decoder = match hw_spec {
             Some((codec, length_size)) => crate::macos_video::HwDecoder::new(codec)
                 .and_then(|decoder| decoder.with_length_size(length_size)),
@@ -4092,5 +4404,97 @@ mod tests {
                 assert_eq!(image.pixels()[oy * out_w + ox], expected);
             }
         }
+    }
+
+    #[test]
+    fn find_hevc_sample_entry_parses_hvc1_with_pasp_before_hvcc_and_guards_corrupt_boxes() {
+        fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        let vps = vec![0x40, 0x01, 0x0C, 0x01];
+        let sps = vec![0x42, 0x01, 0x01, 0x01, 0x60];
+        let pps = vec![0x44, 0x01, 0xC1, 0x72];
+
+        let mut hvcc = vec![0u8; 23];
+        hvcc[0] = 1; // configurationVersion
+        hvcc[21] = 0xFF; // lengthSizeMinusOne = 3 -> 4-byte NAL length prefix
+        hvcc[22] = 3; // numOfArrays (VPS, SPS, PPS)
+        for (nal_type, data) in [(32u8, &vps), (33u8, &sps), (34u8, &pps)] {
+            hvcc.push(0x80 | nal_type);
+            hvcc.extend_from_slice(&1u16.to_be_bytes());
+            hvcc.extend_from_slice(&(data.len() as u16).to_be_bytes());
+            hvcc.extend_from_slice(data);
+        }
+
+        // VisualSampleEntry: 78-byte header + `pasp` BEFORE `hvcC` (common in iPhone MP4s).
+        let mut hvc1_payload = vec![0u8; 78];
+        hvc1_payload[24..26].copy_from_slice(&1920u16.to_be_bytes());
+        hvc1_payload[26..28].copy_from_slice(&1080u16.to_be_bytes());
+        hvc1_payload.extend_from_slice(&mp4_box(b"pasp", &[0, 0, 0, 1, 0, 0, 0, 1]));
+        hvc1_payload.extend_from_slice(&mp4_box(b"hvcC", &hvcc));
+
+        let mut stsd_payload = vec![0u8; 8];
+        stsd_payload[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&mp4_box(b"hvc1", &hvc1_payload));
+
+        let stbl = mp4_box(b"stbl", &mp4_box(b"stsd", &stsd_payload));
+        let minf = mp4_box(b"minf", &stbl);
+        let mdia = mp4_box(b"mdia", &minf);
+
+        // Version-0 tkhd with track_id = 2.
+        let mut tkhd_payload = vec![0u8; 20];
+        tkhd_payload[12..16].copy_from_slice(&2u32.to_be_bytes());
+        let trak = mp4_box(b"trak", &[mp4_box(b"tkhd", &tkhd_payload), mdia].concat());
+        let moov = mp4_box(b"moov", &trak);
+        let mdat = mp4_box(b"mdat", &[0xAA; 32]);
+        let mp4_bytes = [mp4_box(b"ftyp", b"isom    "), mdat, moov].concat();
+
+        let (track_id, entry) = find_hevc_sample_entry(
+            &mut std::io::Cursor::new(&mp4_bytes),
+            mp4_bytes.len() as u64,
+            None,
+        )
+        .expect("finds hvc1 entry");
+        assert_eq!(track_id, 2);
+        assert_eq!(
+            entry,
+            HevcSampleEntry {
+                width: 1920,
+                height: 1080,
+                vps,
+                sps,
+                pps,
+                length_size: 4,
+            }
+        );
+
+        // Filtering by a non-matching track_id returns None.
+        assert_eq!(
+            find_hevc_sample_entry(
+                &mut std::io::Cursor::new(&mp4_bytes),
+                mp4_bytes.len() as u64,
+                Some(1),
+            ),
+            None
+        );
+
+        // Corrupt / truncated inputs return None without panicking.
+        assert_eq!(
+            find_hevc_sample_entry(&mut std::io::Cursor::new(b""), 0, None),
+            None
+        );
+        assert_eq!(
+            find_hevc_sample_entry(&mut std::io::Cursor::new(b"   moov"), 8, None),
+            None
+        );
+        assert_eq!(
+            find_hevc_sample_entry(&mut std::io::Cursor::new(&mp4_bytes[..32]), 32, None),
+            None
+        );
     }
 }

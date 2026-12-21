@@ -754,12 +754,19 @@ fn build_mp4_decoded(
 
 /// Decodes the video track of an MP4 of `size` bytes read from `reader`.
 fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
-    reader: R,
+    #[cfg(target_os = "macos")] mut reader: R,
+    #[cfg(not(target_os = "macos"))] reader: R,
     size: u64,
     limit: usize,
 ) -> Option<Decoded> {
+    #[cfg(target_os = "macos")]
+    let hevc_entry = {
+        let entry = crate::video::find_hevc_sample_entry(&mut reader, size, None);
+        reader.seek(std::io::SeekFrom::Start(0)).ok()?;
+        entry
+    };
     let mut mp4 = mp4::Mp4Reader::read_header(reader, size).ok()?;
-    let (track_id, timescale, shift, end, avc_params, count) = {
+    let (track_id, timescale, shift, end, avc_params, count, turns) = {
         let track = mp4
             .tracks()
             .values()
@@ -777,6 +784,7 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
         } else {
             None
         };
+        let matrix = &track.trak.tkhd.matrix;
         (
             track.track_id(),
             u64::from(track.timescale().max(1)),
@@ -784,6 +792,7 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
             track.duration(),
             avc_params,
             track.sample_count(),
+            crate::video::quarter_turns(matrix.a, matrix.b, matrix.c, matrix.d),
         )
     };
     let end = (end.as_nanos() * u128::from(timescale) / 1_000_000_000) as i64;
@@ -794,6 +803,12 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
         .values()
         .find(|track| track.track_id() == track_id)
         .and_then(crate::video::track_hw_codec)
+        .or_else(|| {
+            hevc_entry
+                .as_ref()
+                .filter(|(id, _)| *id == track_id)
+                .map(|(_, entry)| (entry.to_codec(), entry.length_size))
+        })
     {
         match crate::macos_video::HwDecoder::new(codec)
             .and_then(|decoder| decoder.with_length_size(length_size))
@@ -812,7 +827,7 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
                     };
                     let pts = sample.start_time as i64 + i64::from(sample.rendering_offset);
                     if let Ok(Some((frame_pts, frame))) = hw.decode_avcc_sample(&sample.bytes, pts)
-                        && let Some(image) = hw_frame_of(frame)
+                        && let Some(image) = hw_frame_of(frame, turns)
                     {
                         times.push(frame_pts);
                         images.push(image);
@@ -824,7 +839,7 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
                             truncated = true;
                             break;
                         }
-                        if let Some(image) = hw_frame_of(frame) {
+                        if let Some(image) = hw_frame_of(frame, turns) {
                             times.push(frame_pts);
                             images.push(image);
                         }
@@ -875,7 +890,7 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
         annex_b.clear();
         avcc_to_annex_b(&mut annex_b, &sample.bytes);
         if let Ok(Some(yuv)) = decoder.decode(&annex_b)
-            && let Some(image) = frame_of(&yuv)
+            && let Some(image) = frame_of(&yuv, turns)
         {
             images.push(image);
         }
@@ -886,7 +901,7 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
                 truncated = true;
                 break;
             }
-            if let Some(image) = frame_of(yuv) {
+            if let Some(image) = frame_of(yuv, turns) {
                 images.push(image);
             }
         }
@@ -914,15 +929,28 @@ pub(crate) fn poster(bytes: &[u8]) -> Option<Poster> {
         .tracks()
         .values()
         .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))?;
-    let (width, height) = {
+    let matrix = &track.trak.tkhd.matrix;
+    let turns = crate::video::quarter_turns(matrix.a, matrix.b, matrix.c, matrix.d);
+    let (raw_width, raw_height) = {
         let (w, h) = (u32::from(track.width()), u32::from(track.height()));
         if w > 0 && h > 0 {
             (w, h)
         } else if let Some(hev1) = track.trak.mdia.minf.stbl.stsd.hev1.as_ref() {
             (u32::from(hev1.width), u32::from(hev1.height))
+        } else if let Some((_, entry)) = crate::video::find_hevc_sample_entry(
+            &mut std::io::Cursor::new(bytes),
+            size,
+            Some(track.track_id()),
+        ) {
+            (u32::from(entry.width), u32::from(entry.height))
         } else {
             (w, h)
         }
+    };
+    let (width, height) = if turns % 2 == 1 {
+        (raw_height, raw_width)
+    } else {
+        (raw_width, raw_height)
     };
     let seconds = mp4.duration().as_secs_f64().round() as u32;
     // A second in, within what a sixty-frame clip costs to decode.
@@ -1013,8 +1041,8 @@ fn enforce_budget(animations: &mut Animations, path: &Path, now: Instant) {
     }
 }
 
-/// Converts and scales one decoded frame.
-fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>) -> Option<ColorImage> {
+/// Converts, scales, and rotates one decoded frame.
+fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>, turns: u8) -> Option<ColorImage> {
     use openh264::formats::YUVSource;
 
     let (width, height) = yuv.dimensions();
@@ -1024,13 +1052,22 @@ fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>) -> Option<ColorImage> {
     let mut rgba = vec![0u8; width * height * 4];
     yuv.write_rgba8(&mut rgba);
     let image = image::RgbaImage::from_raw(width as u32, height as u32, rgba)?;
-    let out_width = (width as u32).min(MAX_WIDTH);
-    let out_height = ((height as u64 * out_width as u64 / width as u64) as u32).max(1);
-    let scaled = if out_width == width as u32 {
-        image
+    let turns = turns & 3;
+    let rotated = match turns {
+        1 => image::imageops::rotate90(&image),
+        2 => image::imageops::rotate180(&image),
+        3 => image::imageops::rotate270(&image),
+        _ => image,
+    };
+    let out_width = rotated.width().min(MAX_WIDTH);
+    let out_height = ((u64::from(rotated.height()) * u64::from(out_width)
+        / u64::from(rotated.width())) as u32)
+        .max(1);
+    let scaled = if out_width == rotated.width() {
+        rotated
     } else {
         image::imageops::resize(
-            &image,
+            &rotated,
             out_width,
             out_height,
             image::imageops::FilterType::Triangle,
@@ -1039,16 +1076,27 @@ fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>) -> Option<ColorImage> {
     Some(to_color_image(scaled))
 }
 
-/// Converts and scales one VideoToolbox decoded frame to at most [`MAX_WIDTH`] pixels wide.
+/// Converts, rotates, and scales one VideoToolbox decoded frame to at most
+/// [`MAX_WIDTH`] pixels wide in display orientation.
 #[cfg(target_os = "macos")]
-fn hw_frame_of(frame: crate::macos_video::DecodedFrame) -> Option<ColorImage> {
+fn hw_frame_of(frame: crate::macos_video::DecodedFrame, turns: u8) -> Option<ColorImage> {
     if frame.width == 0 || frame.height == 0 {
         return None;
     }
-    let out_width = frame.width.min(MAX_WIDTH);
-    let out_height =
-        ((u64::from(frame.height) * u64::from(out_width) / u64::from(frame.width)) as u32).max(1);
-    frame.to_color_image_fitted(out_width, out_height, 0)
+    let turns = turns & 3;
+    let (display_w, display_h) = if turns % 2 == 1 {
+        (frame.height, frame.width)
+    } else {
+        (frame.width, frame.height)
+    };
+    let out_w = display_w.min(MAX_WIDTH);
+    let out_h = ((u64::from(display_h) * u64::from(out_w) / u64::from(display_w)) as u32).max(1);
+    let (pre_w, pre_h) = if turns % 2 == 1 {
+        (out_h, out_w)
+    } else {
+        (out_w, out_h)
+    };
+    frame.to_color_image_fitted(pre_w, pre_h, turns)
 }
 
 /// Media time an MP4's edit list starts showing from, in track time units.
@@ -1398,6 +1446,174 @@ mod tests {
         let poster = poster(&swapped).expect("an MP4");
         assert_eq!((poster.width, poster.height), (320, 180));
         assert!(poster.picture.is_some(), "it decodes");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn iphone_hvc1_hevc_mp4_extracts_crisp_upright_poster_via_videotoolbox() {
+        fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(fourcc);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn build_hvc1_mp4(
+            width: u16,
+            height: u16,
+            kf: &crate::macos_video::HevcTestKeyframe,
+            matrix: [i32; 9],
+            zero_tkhd_dims: bool,
+        ) -> Vec<u8> {
+            let ftyp = mp4_box(b"ftyp", b"isom   isommp41");
+
+            // mvhd (version 0, timescale 1000, duration 1000 = 1s).
+            let mut mvhd = vec![0u8; 100];
+            mvhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+            mvhd[16..20].copy_from_slice(&1000u32.to_be_bytes());
+            mvhd[20..24].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // rate 1.0
+            mvhd[24..26].copy_from_slice(&0x0100u16.to_be_bytes()); // volume 1.0
+            mvhd[36..40].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            mvhd[52..56].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+            mvhd[68..72].copy_from_slice(&0x4000_0000u32.to_be_bytes());
+            mvhd[96..100].copy_from_slice(&2u32.to_be_bytes()); // next_track_id
+
+            // tkhd (version 0, track_id 1).
+            let mut tkhd = vec![0u8; 84];
+            tkhd[3] = 3; // enabled | in_movie
+            tkhd[12..16].copy_from_slice(&1u32.to_be_bytes());
+            tkhd[20..24].copy_from_slice(&1000u32.to_be_bytes());
+            for (idx, value) in matrix.iter().enumerate() {
+                let off = 40 + idx * 4;
+                tkhd[off..off + 4].copy_from_slice(&value.to_be_bytes());
+            }
+            if !zero_tkhd_dims {
+                tkhd[76..80].copy_from_slice(&(u32::from(width) << 16).to_be_bytes());
+                tkhd[80..84].copy_from_slice(&(u32::from(height) << 16).to_be_bytes());
+            }
+
+            // mdhd (version 0, timescale 1000, duration 1000).
+            let mut mdhd = vec![0u8; 24];
+            mdhd[12..16].copy_from_slice(&1000u32.to_be_bytes());
+            mdhd[16..20].copy_from_slice(&1000u32.to_be_bytes());
+
+            // hdlr (vide).
+            let mut hdlr = vec![0u8; 25];
+            hdlr[8..12].copy_from_slice(b"vide");
+
+            // vmhd + dinf/dref/url.
+            let mut vmhd = vec![0u8; 12];
+            vmhd[3] = 1;
+            let url_box = mp4_box(b"url ", &[0, 0, 0, 1]);
+            let mut dref = vec![0u8; 8];
+            dref[4..8].copy_from_slice(&1u32.to_be_bytes());
+            dref.extend_from_slice(&url_box);
+            let dinf = mp4_box(b"dinf", &mp4_box(b"dref", &dref));
+
+            // hvcC inside hvc1, preceded by pasp as Apple/iPhone encoders write it.
+            let mut hvcc = vec![0u8; 23];
+            hvcc[0] = 1;
+            hvcc[21] = 0xFF; // 4-byte NAL length prefix
+            hvcc[22] = 3;
+            for (nal_type, data) in [(32u8, &kf.vps), (33u8, &kf.sps), (34u8, &kf.pps)] {
+                hvcc.push(0x80 | nal_type);
+                hvcc.extend_from_slice(&1u16.to_be_bytes());
+                hvcc.extend_from_slice(&(data.len() as u16).to_be_bytes());
+                hvcc.extend_from_slice(data);
+            }
+            let mut hvc1 = vec![0u8; 78];
+            hvc1[6..8].copy_from_slice(&1u16.to_be_bytes());
+            hvc1[24..26].copy_from_slice(&width.to_be_bytes());
+            hvc1[26..28].copy_from_slice(&height.to_be_bytes());
+            hvc1[28..32].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+            hvc1[32..36].copy_from_slice(&0x0048_0000u32.to_be_bytes());
+            hvc1[40..42].copy_from_slice(&1u16.to_be_bytes());
+            hvc1[74..76].copy_from_slice(&0x0018u16.to_be_bytes());
+            hvc1[76..78].copy_from_slice(&0xFFFFu16.to_be_bytes());
+            hvc1.extend_from_slice(&mp4_box(b"pasp", &[0, 0, 0, 1, 0, 0, 0, 1]));
+            hvc1.extend_from_slice(&mp4_box(b"hvcC", &hvcc));
+
+            let mut stsd = vec![0u8; 8];
+            stsd[4..8].copy_from_slice(&1u32.to_be_bytes());
+            stsd.extend_from_slice(&mp4_box(b"hvc1", &hvc1));
+
+            let mut stts = vec![0u8; 16];
+            stts[4..8].copy_from_slice(&1u32.to_be_bytes());
+            stts[8..12].copy_from_slice(&1u32.to_be_bytes());
+            stts[12..16].copy_from_slice(&1000u32.to_be_bytes());
+
+            let mut stsc = vec![0u8; 20];
+            stsc[4..8].copy_from_slice(&1u32.to_be_bytes());
+            stsc[8..12].copy_from_slice(&1u32.to_be_bytes());
+            stsc[12..16].copy_from_slice(&1u32.to_be_bytes());
+            stsc[16..20].copy_from_slice(&1u32.to_be_bytes());
+
+            let mut stsz = vec![0u8; 16];
+            stsz[8..12].copy_from_slice(&1u32.to_be_bytes());
+            stsz[12..16].copy_from_slice(&(kf.sample.len() as u32).to_be_bytes());
+
+            let build_moov = |mdat_data_offset: u32| -> Vec<u8> {
+                let mut stco = vec![0u8; 12];
+                stco[4..8].copy_from_slice(&1u32.to_be_bytes());
+                stco[8..12].copy_from_slice(&mdat_data_offset.to_be_bytes());
+
+                let stbl = mp4_box(
+                    b"stbl",
+                    &[
+                        mp4_box(b"stsd", &stsd),
+                        mp4_box(b"stts", &stts),
+                        mp4_box(b"stsc", &stsc),
+                        mp4_box(b"stsz", &stsz),
+                        mp4_box(b"stco", &stco),
+                    ]
+                    .concat(),
+                );
+                let minf = mp4_box(
+                    b"minf",
+                    &[mp4_box(b"vmhd", &vmhd), dinf.clone(), stbl].concat(),
+                );
+                let mdia = mp4_box(
+                    b"mdia",
+                    &[mp4_box(b"mdhd", &mdhd), mp4_box(b"hdlr", &hdlr), minf].concat(),
+                );
+                let trak = mp4_box(b"trak", &[mp4_box(b"tkhd", &tkhd), mdia].concat());
+                mp4_box(b"moov", &[mp4_box(b"mvhd", &mvhd), trak].concat())
+            };
+
+            let dummy_moov = build_moov(0);
+            let mdat_payload_offset = (ftyp.len() + dummy_moov.len() + 8) as u32;
+            let moov = build_moov(mdat_payload_offset);
+            let mdat = mp4_box(b"mdat", &kf.sample);
+            [ftyp, moov, mdat].concat()
+        }
+
+        let kf = crate::macos_video::encode_hevc_test_keyframe(160, 96)
+            .expect("VideoToolbox HEVC test keyframe");
+        let identity = [1 << 16, 0, 0, 0, 1 << 16, 0, 0, 0, 1 << 30];
+        let landscape = build_hvc1_mp4(160, 96, &kf, identity, true);
+
+        let result = poster(&landscape).expect("parses hvc1 HEVC MP4");
+        assert_eq!((result.width, result.height, result.seconds), (160, 96, 1));
+        let pic = result
+            .picture
+            .expect("VideoToolbox decodes hvc1 outgoing thumbnail");
+        assert_eq!(pic.dimensions(), (160, 96));
+        let left = pic.get_pixel(24, 48);
+        let right = pic.get_pixel(136, 48);
+        assert_ne!(left, right, "decoded HEVC color bars must not be blank");
+        assert!(left[0] > 180 && left[2] < 80, "left bar red: {left:?}");
+        assert!(right[2] > 180 && right[0] < 80, "right bar blue: {right:?}");
+
+        // 90 deg CW portrait rotation matrix swaps reported dimensions & thumbnail upright.
+        let rotate_90 = [0, 1 << 16, 0, -(1 << 16), 0, 0, 0, 0, 1 << 30];
+        let portrait = build_hvc1_mp4(160, 96, &kf, rotate_90, false);
+        let portrait_poster = poster(&portrait).expect("parses rotated hvc1 MP4");
+        assert_eq!((portrait_poster.width, portrait_poster.height), (96, 160));
+        let portrait_pic = portrait_poster
+            .picture
+            .expect("decodes rotated hvc1 thumbnail");
+        assert_eq!(portrait_pic.dimensions(), (96, 160));
     }
 
     /// Verifies animated WebP frame disposal.

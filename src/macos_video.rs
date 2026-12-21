@@ -253,6 +253,15 @@ unsafe extern "C" {
         parameter_set_count_out: *mut usize,
         nal_unit_header_length_out: *mut c_int,
     ) -> OSStatus;
+    #[cfg(test)]
+    fn CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+        video_desc: CMFormatDescriptionRef,
+        parameter_set_index: usize,
+        parameter_set_pointer_out: *mut *const u8,
+        parameter_set_size_out: *mut usize,
+        parameter_set_count_out: *mut usize,
+        nal_unit_header_length_out: *mut c_int,
+    ) -> OSStatus;
 
     fn CMBlockBufferCreateWithMemoryBlock(
         structure_allocator: CFAllocatorRef,
@@ -2033,6 +2042,202 @@ fn append_length_prefixed_as_annex_b(out: &mut Vec<u8>, avcc: &[u8], length_size
 // ---------------------------------------------------------------------------
 // Unit tests
 // ---------------------------------------------------------------------------
+
+/// One VideoToolbox-encoded HEVC keyframe plus its parameter sets, used by
+/// macOS unit tests to construct genuine `hvc1` MP4 fixtures in memory.
+#[cfg(test)]
+pub(crate) struct HevcTestKeyframe {
+    pub vps: Vec<u8>,
+    pub sps: Vec<u8>,
+    pub pps: Vec<u8>,
+    pub sample: Vec<u8>,
+}
+
+/// Encodes a synthetic red/green/blue vertical color-bar frame to HEVC (`hvc1`)
+/// with Apple VideoToolbox for end-to-end thumbnail/poster unit tests.
+#[cfg(test)]
+pub(crate) fn encode_hevc_test_keyframe(
+    width: u32,
+    height: u32,
+) -> Result<HevcTestKeyframe, String> {
+    const K_CM_VIDEO_CODEC_TYPE_HEVC: OSType = u32::from_be_bytes(*b"hvc1");
+
+    struct HevcSink {
+        result: Mutex<Option<Result<HevcTestKeyframe, String>>>,
+    }
+
+    unsafe extern "C" fn hevc_callback(
+        ref_con: *mut c_void,
+        _source_frame_ref_con: *mut c_void,
+        status: OSStatus,
+        _info_flags: VTEncodeInfoFlags,
+        sample_buffer: CMSampleBufferRef,
+    ) {
+        if ref_con.is_null() {
+            return;
+        }
+        // SAFETY: `ref_con` is our live `HevcSink` until session invalidation.
+        let sink = unsafe { &*ref_con.cast::<HevcSink>() };
+        if status != 0 || sample_buffer.is_null() {
+            let mut guard = sink.result.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some(Err(format!("HEVC encode callback failed ({status})")));
+            return;
+        }
+        // SAFETY: Valid `CMSampleBufferRef` delivered by VideoToolbox.
+        let format_desc = unsafe { CMSampleBufferGetFormatDescription(sample_buffer) };
+        let data_buf = unsafe { CMSampleBufferGetDataBuffer(sample_buffer) };
+        if format_desc.is_null() || data_buf.is_null() {
+            return;
+        }
+        let mut count: usize = 0;
+        let count_status = unsafe {
+            CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                format_desc,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &raw mut count,
+                ptr::null_mut(),
+            )
+        };
+        if count_status != 0 || count < 3 {
+            return;
+        }
+        let mut vps = None;
+        let mut sps = None;
+        let mut pps = None;
+        for idx in 0..count {
+            let mut ptr_out: *const u8 = ptr::null();
+            let mut size_out: usize = 0;
+            let ps_status = unsafe {
+                CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(
+                    format_desc,
+                    idx,
+                    &raw mut ptr_out,
+                    &raw mut size_out,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                )
+            };
+            if ps_status == 0 && !ptr_out.is_null() && size_out > 0 {
+                // SAFETY: CoreMedia returns a valid byte slice of `size_out`.
+                let slice = unsafe { slice::from_raw_parts(ptr_out, size_out) };
+                match (slice[0] >> 1) & 0x3F {
+                    32 if vps.is_none() => vps = Some(slice.to_vec()),
+                    33 if sps.is_none() => sps = Some(slice.to_vec()),
+                    34 if pps.is_none() => pps = Some(slice.to_vec()),
+                    _ => {}
+                }
+            }
+        }
+        let data_len = unsafe { CMBlockBufferGetDataLength(data_buf) };
+        let mut sample = vec![0u8; data_len];
+        let copy_status = unsafe {
+            CMBlockBufferCopyDataBytes(data_buf, 0, data_len, sample.as_mut_ptr().cast::<c_void>())
+        };
+        if copy_status != 0 {
+            return;
+        }
+        if let (Some(vps), Some(sps), Some(pps)) = (vps, sps, pps) {
+            let mut guard = sink.result.lock().unwrap_or_else(|p| p.into_inner());
+            *guard = Some(Ok(HevcTestKeyframe {
+                vps,
+                sps,
+                pps,
+                sample,
+            }));
+        }
+    }
+
+    let w = width as usize;
+    let h = height as usize;
+    let mut y = vec![0u8; w * h];
+    let mut u = vec![128u8; (w / 2) * (h / 2)];
+    let mut v = vec![128u8; (w / 2) * (h / 2)];
+    // Left third red, middle green, right blue (BT.601 YUV).
+    for row in 0..h {
+        for col in 0..w {
+            let (ly, lu, lv) = if col < w / 3 {
+                (82u8, 90u8, 240u8)
+            } else if col < (2 * w) / 3 {
+                (145u8, 54u8, 34u8)
+            } else {
+                (41u8, 240u8, 110u8)
+            };
+            y[row * w + col] = ly;
+            if row % 2 == 0 && col % 2 == 0 {
+                let idx = (row / 2) * (w / 2) + (col / 2);
+                u[idx] = lu;
+                v[idx] = lv;
+            }
+        }
+    }
+    let pixel_buf = create_i420_pixel_buffer(w, h, &y, &u, &v, (w, w / 2, w / 2))?;
+
+    let sink_raw = Box::into_raw(Box::new(HevcSink {
+        result: Mutex::new(None),
+    }));
+    let mut session: VTCompressionSessionRef = ptr::null_mut();
+    let status = unsafe {
+        VTCompressionSessionCreate(
+            ptr::null(),
+            width as i32,
+            height as i32,
+            K_CM_VIDEO_CODEC_TYPE_HEVC,
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            Some(hevc_callback),
+            sink_raw.cast::<c_void>(),
+            &raw mut session,
+        )
+    };
+    if status != 0 || session.is_null() {
+        unsafe { drop(Box::from_raw(sink_raw)) };
+        return Err(format!(
+            "VTCompressionSessionCreate(HEVC) failed ({status})"
+        ));
+    }
+
+    let _ = unsafe {
+        VTSessionSetProperty(
+            session,
+            kVTCompressionPropertyKey_AllowFrameReordering,
+            kCFBooleanFalse,
+        )
+    };
+    let _ = unsafe { VTCompressionSessionPrepareToEncodeFrames(session) };
+
+    let pts = CMTime::make(0, 30);
+    let dur = CMTime::make(1, 30);
+    let enc_status = unsafe {
+        VTCompressionSessionEncodeFrame(
+            session,
+            pixel_buf.as_ptr(),
+            pts,
+            dur,
+            ptr::null(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        )
+    };
+    let _ = unsafe { VTCompressionSessionCompleteFrames(session, CMTime::INVALID) };
+    unsafe {
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session.cast_const());
+    }
+    // SAFETY: Session is invalidated and released; no further callbacks can fire.
+    let sink = unsafe { Box::from_raw(sink_raw) };
+    if enc_status != 0 {
+        return Err(format!(
+            "VTCompressionSessionEncodeFrame(HEVC) failed ({enc_status})"
+        ));
+    }
+    sink.result
+        .into_inner()
+        .unwrap_or_else(|p| p.into_inner())
+        .ok_or_else(|| "HEVC encoder produced no keyframe".to_owned())?
+}
 
 #[cfg(test)]
 mod tests {
