@@ -345,7 +345,9 @@ impl BoundedImageLoader {
         let request = self.work.begin(ctx, uri);
         let ctx = ctx.clone();
         let uri = uri.to_owned();
-        let priority = if bound.max_side <= THUMBNAIL.max_side {
+        let priority = if bound.max_side <= THUMBNAIL.max_side
+            || cover.is_some_and(|[w, h]| w.max(h) <= 384)
+        {
             DecodePriority::Fast
         } else {
             DecodePriority::Normal
@@ -378,7 +380,7 @@ fn decoder_threads() -> usize {
         .map(usize::from)
         .unwrap_or(4)
         / 2)
-    .clamp(2, 6)
+    .clamp(2, 8)
 }
 
 /// The most scratch a decoder keeps between pictures: a 12-megapixel photo's
@@ -971,6 +973,58 @@ impl ImageLoader for BoundedImageLoader {
             Some((cover, file)) => (Some(cover), file),
             None => (None, uri),
         };
+        // Fast path for small local gallery/avatar thumbnails on macOS: unless
+        // the URI was pre-included in memory (e.g. tests via `include_bytes`),
+        // bypass `egui_extras::FileLoader`'s full-file read + thread spawn and
+        // decode straight from disk via `CGImageSourceCreateWithURL` on the
+        // `Fast` priority lane (~0.5 ms per tile, 8 in parallel).
+        #[cfg(target_os = "macos")]
+        if let Some(cover_box) = cover
+            && cover_box[0].max(cover_box[1]) <= 384
+            && let Some(raw_path) = file.strip_prefix("file://")
+        {
+            let in_memory = ctx.loaders().bytes.lock().iter().any(|loader| {
+                loader.id().contains("DefaultBytesLoader")
+                    && matches!(loader.load(ctx, file), Ok(BytesPoll::Ready { .. }))
+            });
+            if !in_memory {
+                let path = std::path::PathBuf::from(raw_path);
+                let bound = bound_for(file);
+                let side = texture_side(ctx);
+                let request = self.work.begin(ctx, uri);
+                let sized_ctx = ctx.clone();
+                let sized_uri = uri.to_owned();
+                decode_later_with_priority(
+                    DecodePriority::Fast,
+                    Box::new(move |scratch| {
+                        let result = if let Some(decoded) = crate::macos_photo::decode_url_thumbnail(
+                            &path,
+                            bound.max_side,
+                            bound.max_alloc,
+                            Some(cover_box),
+                            side,
+                        ) {
+                            Ok(macos_decoded_to_color_image(decoded))
+                        } else {
+                            std::fs::read(&path)
+                                .map_err(|err| err.to_string())
+                                .and_then(|bytes| {
+                                    decode_into(&bytes, bound, Some(cover_box), side, scratch)
+                                })
+                        };
+                        if let Ok(image) = &result {
+                            crate::image_cache::sized(
+                                &sized_ctx,
+                                &sized_uri,
+                                std::mem::size_of_val(image.pixels()),
+                            );
+                        }
+                        request.finish(result);
+                    }),
+                );
+                return Ok(ImagePoll::Pending { size: None });
+            }
+        }
         match ctx.try_load_bytes(file) {
             Ok(BytesPoll::Ready { bytes, .. }) => {
                 // Only this loader reads a scaled URI, and the image crate
@@ -2069,8 +2123,8 @@ mod tests {
     fn decoder_pool_scales_within_bounds_and_runs_jobs_in_parallel() {
         let threads = decoder_threads();
         assert!(
-            (2..=6).contains(&threads),
-            "decoder_threads() must stay in 2..=6, got {threads}"
+            (2..=8).contains(&threads),
+            "decoder_threads() must stay in 2..=8, got {threads}"
         );
         let decoders = Decoders::start(Duration::from_secs(5));
         let barrier = Arc::new(std::sync::Barrier::new(threads));

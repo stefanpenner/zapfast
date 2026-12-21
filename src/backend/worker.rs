@@ -1918,7 +1918,7 @@ struct PendingAvatar {
 }
 
 /// Maximum number of concurrent attachment downloads per account.
-const MAX_CONCURRENT_DOWNLOADS: usize = 6;
+const MAX_CONCURRENT_DOWNLOADS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DownloadPriority {

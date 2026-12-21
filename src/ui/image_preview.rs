@@ -449,17 +449,27 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             );
 
             // Inset from the window's edges, so the title does not touch the
-            // left one and the close button keeps clear of the right.
-            // The header drags the window, and its actions stay clear of the
-            // caption buttons ZapFast draws over the window's corners.
+            // left one (or overlap macOS's traffic lights) and the close
+            // button keeps clear of the right. The header drags the window.
+            if theme::chrome_in_headers(ui.ctx()) {
+                super::titlebar_drag(ui, header_rect);
+            }
             super::caption_drag(ui, header_rect);
             let room = super::caption_room(ui.ctx(), header_rect, 0.0);
-            let inset = header_rect.shrink2(vec2(14.0, 0.0));
+            let left_inset = if theme::macos_chrome(ui.ctx()) {
+                theme::traffic_light_inset(ui.ctx()).max(14.0)
+            } else {
+                14.0 + room.left
+            };
             let inset = Rect::from_min_max(
-                inset.min + vec2(room.left, 0.0),
-                inset.max - vec2(room.right, 0.0),
+                pos2(header_rect.min.x + left_inset, header_rect.min.y),
+                pos2(header_rect.max.x - 14.0 - room.right, header_rect.max.y),
             );
-            let mut head = ui.new_child(UiBuilder::new().max_rect(inset));
+            let mut head = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(inset)
+                    .layout(Layout::left_to_right(Align::Center)),
+            );
             head.set_clip_rect(header_rect);
             header(
                 app,
@@ -761,11 +771,13 @@ fn header(
             _ => None,
         });
     let hd = is_hd_photo(app, item, chat, &message, clip);
-    ui.horizontal(|ui| {
-        // The actions are laid out from the right edge first, and the title
-        // takes what is left of the row, truncated: a long chat name used to
-        // run under the icons.
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(
+        ui.available_size(),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            // The actions are laid out from the right edge first, and the title
+            // takes what is left of the row, truncated: a long chat name used to
+            // run under the icons.
             if theme::icon_button(
                 ui,
                 Icon::X,
@@ -1019,8 +1031,8 @@ fn header(
                     hd_pill(ui, &palette);
                 }
             });
-        });
-    });
+        },
+    );
 }
 
 fn hd_pill_width(ui: &egui::Ui, palette: &theme::Palette) -> f32 {
@@ -2805,10 +2817,12 @@ fn strip_bar(
             return;
         }
         let thumb_top = strip_rect.center().y - THUMB * 0.5;
-        let first = (((viewport.min.x - pad) / pitch).floor() as isize - 2)
+        let first = (((viewport.min.x - pad) / pitch).floor() as isize - 4)
             .clamp(0, album.len().saturating_sub(1) as isize) as usize;
-        let last = (((viewport.max.x - pad) / pitch).ceil() as isize + 2)
+        let last = (((viewport.max.x - pad) / pitch).ceil() as isize + 4)
             .clamp(0, album.len().saturating_sub(1) as isize) as usize;
+        let mut strip_downloads = 0usize;
+        const MAX_STRIP_DOWNLOADS: usize = 8;
         for (index, item) in album.iter().enumerate().take(last + 1).skip(first) {
             let x = strip_rect.min.x + pad + index as f32 * pitch;
             let thumb_rect = Rect::from_min_size(pos2(x, thumb_top), Vec2::splat(THUMB));
@@ -2819,6 +2833,42 @@ fn strip_bar(
             );
             if ui.is_rect_visible(thumb_rect) {
                 thumb(ui, &palette, chat, item, thumb_rect, is_current(item));
+            } else {
+                warm_thumb(ui, chat, item);
+            }
+            // Parallel auto-download for visible strip photos missing both a
+            // local file and an inline archive thumbnail so `[image]` tiles
+            // populate concurrently over HTTP/2 instead of one by one.
+            if strip_downloads < MAX_STRIP_DOWNLOADS
+                && !item.video
+                && item.path.is_none()
+                && item.thumbnail.is_none()
+                && app.settings.auto_download
+                && !chat.is_empty()
+                && !item.id.is_empty()
+                && app
+                    .viewer_media_state
+                    .get(&item.id)
+                    .is_none_or(|state| matches!(state, crate::model::MediaState::Idle))
+            {
+                let allowed = app
+                    .conversations
+                    .get(chat)
+                    .and_then(|conversation| conversation.message(&item.id))
+                    .and_then(|row| media_for(&row.content, item.card))
+                    .is_none_or(|media| {
+                        matches!(media.state, crate::model::MediaState::Idle)
+                            && media.is_within_download_limit()
+                    });
+                if allowed {
+                    strip_downloads += 1;
+                    actions.push(Action::Download {
+                        manual: false,
+                        card: item.card,
+                        chat: chat.to_owned(),
+                        message: item.id.clone(),
+                    });
+                }
             }
             // Custom-painted and clickable, so it needs the same focus
             // reveal and label every other custom control registers.
@@ -3176,6 +3226,43 @@ fn paint_stored_thumb(ui: &egui::Ui, chat: &str, item: &MediaItem, rect: Rect) -
     }
 }
 
+/// Starts decoding an off-screen strip neighbor thumbnail ahead of scroll.
+fn warm_thumb(ui: &egui::Ui, chat: &str, item: &MediaItem) {
+    if item.video {
+        return;
+    }
+    if let Some(path) = item.path.as_deref() {
+        let uri =
+            crate::bounded_image::scaled_uri(path, Vec2::splat(THUMB), ui.ctx().pixels_per_point());
+        crate::image_cache::touch(ui.ctx(), &uri);
+        let _ = egui::Image::new(uri).load_for_size(ui.ctx(), Vec2::splat(THUMB));
+    } else if let Some(bytes) = item.thumbnail.as_deref() {
+        let key = match item.card {
+            Some(card) => super::conversation::carousel_thumbnail_key(&item.id, card),
+            None => item.id.clone(),
+        };
+        let uri = thumbnail_uri(ui.ctx(), chat, &key, bytes);
+        let _ = egui::Image::new(uri).load_for_size(ui.ctx(), Vec2::splat(THUMB));
+    }
+}
+
+fn paint_resident_photo_thumb(ui: &egui::Ui, path: &Path, rect: Rect) -> bool {
+    let file_uri = crate::util::image_uri(path);
+    let Some(resident) = crate::image_cache::resident_scaled(ui.ctx(), &file_uri) else {
+        return false;
+    };
+    let image = egui::Image::new(resident.clone());
+    if let Ok(egui::load::TexturePoll::Ready { texture }) =
+        image.load_for_size(ui.ctx(), rect.size())
+    {
+        crate::image_cache::touch(ui.ctx(), &resident);
+        paint_cover_square(ui, image, texture.size, rect);
+        true
+    } else {
+        false
+    }
+}
+
 fn thumb(
     ui: &egui::Ui,
     palette: &crate::theme::Palette,
@@ -3206,7 +3293,9 @@ fn thumb(
                     image.load_for_size(ui.ctx(), draw_rect.size())
                 {
                     paint_cover_square(ui, image, texture.size, draw_rect);
-                } else if !paint_stored_thumb(ui, chat, item, draw_rect) {
+                } else if !paint_stored_thumb(ui, chat, item, draw_rect)
+                    && !paint_resident_photo_thumb(ui, path, draw_rect)
+                {
                     theme::paint_icon(ui, Icon::Image, draw_rect, 22.0, palette.secondary);
                 }
             } else if !paint_stored_thumb(ui, chat, item, draw_rect) {
@@ -4901,13 +4990,20 @@ mod tests {
             },
         );
         output.textures_delta.clear();
-        // A 600px strip holds ~10 visible 56px tiles (+2 margin each side);
+        // A 600px strip holds ~10 visible 56px tiles (+4 margin each side);
         // virtualized rendering must stay O(visible), nowhere near 2,000 items.
         assert!(
-            output.shapes.len() < 120,
+            output.shapes.len() < 150,
             "strip_bar should virtualize 2,000 items, got {} shapes",
             output.shapes.len()
         );
+        // Visible undownloaded strip photos lacking inline thumbnails trigger
+        // parallel background auto-downloads (capped at 8 per pass).
+        let downloads = actions
+            .iter()
+            .filter(|action| matches!(action, Action::Download { manual: false, .. }))
+            .count();
+        assert_eq!(downloads, 8);
     }
 
     #[test]

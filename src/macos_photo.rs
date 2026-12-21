@@ -127,9 +127,16 @@ unsafe extern "C" {
         length: isize,
         bytes_deallocator: *const c_void,
     ) -> *mut c_void;
+    fn CFURLCreateFromFileSystemRepresentation(
+        allocator: *const c_void,
+        buffer: *const u8,
+        buf_len: isize,
+        is_directory: u8,
+    ) -> *mut c_void;
 
     fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut c_void;
     fn CGImageSourceCreateWithData(data: *const c_void, options: *const c_void) -> *mut c_void;
+    fn CGImageSourceCreateWithURL(url: *const c_void, options: *const c_void) -> *mut c_void;
     fn CGImageSourceCopyPropertiesAtIndex(
         isrc: *mut c_void,
         index: usize,
@@ -665,6 +672,88 @@ unsafe fn draw_cg_into_buffer(
 ///
 /// Returns `None` if ImageIO cannot decode the bytes or if bounds are exceeded,
 /// letting callers fall back cleanly to pure-Rust decoders.
+unsafe fn decode_rgba8_from_source(
+    src: *mut c_void,
+    max_side: u32,
+    max_alloc: u64,
+    cover: Option<[u32; 2]>,
+    texture_side: u32,
+) -> Option<DecodedRgba8> {
+    // SAFETY: Caller passes a valid `CGImageSourceRef`.
+    let meta = unsafe { inspect_source(src) }?;
+    if !check_bounds(meta.raw_width, meta.raw_height, max_side, max_alloc, 4) {
+        return None;
+    }
+    let (target_w, target_h) =
+        target_dimensions_rgba8(meta.source_width, meta.source_height, cover, texture_side)?;
+    let needs_downscale = target_w < meta.source_width || target_h < meta.source_height;
+
+    let (cg, dst_w, dst_h, draw_orient) = if needs_downscale {
+        let max_edge = target_w.max(target_h);
+        // SAFETY: Creates a temporary options dictionary for thumbnail decode.
+        let opts = unsafe { make_thumbnail_options(max_edge, None) }?;
+        // SAFETY: `src` and `opts` are valid CoreFoundation objects.
+        let thumb = CfRef::new(unsafe {
+            CGImageSourceCreateThumbnailAtIndex(src, 0, opts.as_ptr().cast_const())
+        });
+        if let Some(thumb) = thumb {
+            // SAFETY: `thumb` is a valid `CGImageRef`.
+            let (cw, ch) = unsafe {
+                (
+                    CGImageGetWidth(thumb.as_ptr()),
+                    CGImageGetHeight(thumb.as_ptr()),
+                )
+            };
+            let (cw, ch) = (u32::try_from(cw).ok()?, u32::try_from(ch).ok()?);
+            if cw == 0 || ch == 0 {
+                return None;
+            }
+            let (w, h) = target_dimensions_max_edge(cw, ch, Some(texture_side))?;
+            (thumb, w, h, 1u16)
+        } else {
+            // SAFETY: `src` is a valid `CGImageSourceRef`.
+            let full = CfRef::new(unsafe { CGImageSourceCreateImageAtIndex(src, 0, ptr::null()) })?;
+            (full, target_w, target_h, meta.orientation)
+        }
+    } else {
+        // SAFETY: `src` is a valid `CGImageSourceRef`.
+        let full = CfRef::new(unsafe { CGImageSourceCreateImageAtIndex(src, 0, ptr::null()) })?;
+        (
+            full,
+            meta.source_width,
+            meta.source_height,
+            meta.orientation,
+        )
+    };
+
+    // SAFETY: `cg` is a valid `CGImageRef` and `kCGColorSpaceSRGB` is a
+    // static CoreGraphics color-space constant.
+    let rgba = unsafe {
+        draw_cg_into_buffer(
+            cg.as_ptr(),
+            dst_w,
+            dst_h,
+            draw_orient,
+            BitmapSpec {
+                bpc: 8,
+                bpp: 4,
+                color_space_name: kCGColorSpaceSRGB,
+                bitmap_info: CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+            },
+            max_alloc,
+        )
+    }?;
+    drop(cg);
+
+    Some(DecodedRgba8 {
+        width: dst_w,
+        height: dst_h,
+        source_width: meta.source_width,
+        source_height: meta.source_height,
+        rgba,
+    })
+}
+
 pub fn decode_rgba8(
     bytes: &[u8],
     max_side: u32,
@@ -678,8 +767,8 @@ pub fn decode_rgba8(
     let len = isize::try_from(bytes.len()).ok()?;
 
     objc2::rc::autoreleasepool(|_pool| {
-        // SAFETY: `bytes` outlives `data`, `src`, and `cg`, all of which are
-        // dropped before this closure returns.
+        // SAFETY: `bytes` outlives `data` and `src`, both of which are dropped
+        // before this closure returns.
         let data = CfRef::new(unsafe {
             CFDataCreateWithBytesNoCopy(ptr::null(), bytes.as_ptr(), len, kCFAllocatorNull)
         })?;
@@ -687,86 +776,52 @@ pub fn decode_rgba8(
         let src = CfRef::new(unsafe {
             CGImageSourceCreateWithData(data.as_ptr().cast_const(), ptr::null())
         })?;
-        // SAFETY: `src` is a valid `CGImageSourceRef`.
-        let meta = unsafe { inspect_source(src.as_ptr()) }?;
-        if !check_bounds(meta.raw_width, meta.raw_height, max_side, max_alloc, 4) {
-            return None;
-        }
-        let (target_w, target_h) =
-            target_dimensions_rgba8(meta.source_width, meta.source_height, cover, texture_side)?;
-        let needs_downscale = target_w < meta.source_width || target_h < meta.source_height;
-
-        let (cg, dst_w, dst_h, draw_orient) = if needs_downscale {
-            let max_edge = target_w.max(target_h);
-            // SAFETY: Creates a temporary options dictionary for thumbnail decode.
-            let opts = unsafe { make_thumbnail_options(max_edge, None) }?;
-            // SAFETY: `src` and `opts` are valid CoreFoundation objects.
-            let thumb = CfRef::new(unsafe {
-                CGImageSourceCreateThumbnailAtIndex(src.as_ptr(), 0, opts.as_ptr().cast_const())
-            });
-            if let Some(thumb) = thumb {
-                // SAFETY: `thumb` is a valid `CGImageRef`.
-                let (cw, ch) = unsafe {
-                    (
-                        CGImageGetWidth(thumb.as_ptr()),
-                        CGImageGetHeight(thumb.as_ptr()),
-                    )
-                };
-                let (cw, ch) = (u32::try_from(cw).ok()?, u32::try_from(ch).ok()?);
-                if cw == 0 || ch == 0 {
-                    return None;
-                }
-                let (w, h) = target_dimensions_max_edge(cw, ch, Some(texture_side))?;
-                (thumb, w, h, 1u16)
-            } else {
-                // SAFETY: `src` is a valid `CGImageSourceRef`.
-                let full = CfRef::new(unsafe {
-                    CGImageSourceCreateImageAtIndex(src.as_ptr(), 0, ptr::null())
-                })?;
-                (full, target_w, target_h, meta.orientation)
-            }
-        } else {
-            // SAFETY: `src` is a valid `CGImageSourceRef`.
-            let full = CfRef::new(unsafe {
-                CGImageSourceCreateImageAtIndex(src.as_ptr(), 0, ptr::null())
-            })?;
-            (
-                full,
-                meta.source_width,
-                meta.source_height,
-                meta.orientation,
-            )
+        // SAFETY: `src` is a valid `CGImageSourceRef` backed by live `data`.
+        let decoded = unsafe {
+            decode_rgba8_from_source(src.as_ptr(), max_side, max_alloc, cover, texture_side)
         };
-
-        // SAFETY: `cg` is a valid `CGImageRef` and `kCGColorSpaceSRGB` is a
-        // static CoreGraphics color-space constant.
-        let rgba = unsafe {
-            draw_cg_into_buffer(
-                cg.as_ptr(),
-                dst_w,
-                dst_h,
-                draw_orient,
-                BitmapSpec {
-                    bpc: 8,
-                    bpp: 4,
-                    color_space_name: kCGColorSpaceSRGB,
-                    bitmap_info: CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
-                },
-                max_alloc,
-            )
-        }?;
-        // Drop CF/CG objects in strict dependency order while `bytes` is live.
-        drop(cg);
         drop(src);
         drop(data);
+        decoded
+    })
+}
 
-        Some(DecodedRgba8 {
-            width: dst_w,
-            height: dst_h,
-            source_width: meta.source_width,
-            source_height: meta.source_height,
-            rgba,
-        })
+/// Decodes a local image file directly into a small premultiplied sRGB RGBA8
+/// thumbnail via `CGImageSourceCreateWithURL` without reading the entire full
+/// file into memory first.
+pub fn decode_url_thumbnail(
+    path: &Path,
+    max_side: u32,
+    max_alloc: u64,
+    cover: Option<[u32; 2]>,
+    texture_side: u32,
+) -> Option<DecodedRgba8> {
+    use std::os::unix::ffi::OsStrExt;
+    if max_side == 0 || max_alloc == 0 || texture_side == 0 {
+        return None;
+    }
+    let raw = path.as_os_str().as_bytes();
+    if raw.is_empty() {
+        return None;
+    }
+    let len = isize::try_from(raw.len()).ok()?;
+
+    objc2::rc::autoreleasepool(|_pool| {
+        // SAFETY: `raw` points to `len` valid UTF-8/OS filesystem bytes.
+        let url = CfRef::new(unsafe {
+            CFURLCreateFromFileSystemRepresentation(ptr::null(), raw.as_ptr(), len, 0)
+        })?;
+        // SAFETY: `url` is a valid `CFURLRef`.
+        let src = CfRef::new(unsafe {
+            CGImageSourceCreateWithURL(url.as_ptr().cast_const(), ptr::null())
+        })?;
+        // SAFETY: `src` is a valid `CGImageSourceRef`.
+        let decoded = unsafe {
+            decode_rgba8_from_source(src.as_ptr(), max_side, max_alloc, cover, texture_side)
+        };
+        drop(src);
+        drop(url);
+        decoded
     })
 }
 

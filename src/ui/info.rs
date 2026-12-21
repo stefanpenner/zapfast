@@ -1887,6 +1887,20 @@ fn thumbnail(
         return true;
     }
     if pending_photo {
+        if let Content::Image { media, .. } = &message.content
+            && let Some(path) = media.path.as_deref()
+            && let Some(resident) =
+                crate::image_cache::resident_scaled(ui.ctx(), &crate::util::image_uri(path))
+        {
+            let image = egui::Image::new(resident.clone());
+            if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                image.load_for_size(ui.ctx(), rect.size())
+            {
+                crate::image_cache::touch(ui.ctx(), &resident);
+                paint_cropped(ui, image, texture.size, rect);
+                return true;
+            }
+        }
         ui.painter().rect_filled(rect, 6.0, palette.surface);
         return true;
     }
