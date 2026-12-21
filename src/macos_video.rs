@@ -661,6 +661,9 @@ impl Ord for ReorderEntry {
 pub struct HwDecoder {
     session: VTDecompressionSessionRef,
     format_desc: CMVideoFormatDescriptionRef,
+    /// Active codec parameter sets so in-band H.264 SPS/PPS updates can rebuild
+    /// the format description and VideoToolbox session (including VUI colour matrix).
+    codec: Codec,
     /// Heap-allocated callback state. Destroyed only after the session is
     /// invalidated and released in [`Drop`].
     sink: NonNull<DecoderSink>,
@@ -696,72 +699,14 @@ impl HwDecoder {
             return Err("failed to allocate decoder sink".to_owned());
         };
 
-        let decoder_spec = {
-            // SAFETY: Both keys and values are valid CoreFoundation globals.
-            unsafe {
-                cf_dictionary(
-                    &[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder],
-                    &[kCFBooleanTrue],
-                )
-            }
-        };
-        let decoder_spec = match decoder_spec {
-            Ok(dict) => dict,
+        let session = match create_decompression_session(format_desc.as_ptr(), sink) {
+            Ok(session) => session,
             Err(err) => {
-                // SAFETY: `sink_raw` was not passed to any session yet.
+                // SAFETY: Session creation failed so VideoToolbox holds no reference to `sink`.
                 unsafe { drop(Box::from_raw(sink_raw)) };
                 return Err(err);
             }
         };
-
-        let bgra_num = match cf_number_i32(K_CV_PIXEL_FORMAT_TYPE_32BGRA as i32) {
-            Ok(num) => num,
-            Err(err) => {
-                // SAFETY: `sink_raw` was not passed to any session yet.
-                unsafe { drop(Box::from_raw(sink_raw)) };
-                return Err(err);
-            }
-        };
-
-        let dest_attrs = {
-            // SAFETY: Key is a valid CoreVideo global and value is an owned CFNumber.
-            unsafe { cf_dictionary(&[kCVPixelBufferPixelFormatTypeKey], &[bgra_num.as_ptr()]) }
-        };
-        let dest_attrs = match dest_attrs {
-            Ok(dict) => dict,
-            Err(err) => {
-                // SAFETY: `sink_raw` was not passed to any session yet.
-                unsafe { drop(Box::from_raw(sink_raw)) };
-                return Err(err);
-            }
-        };
-
-        let callback_record = VTDecompressionOutputCallbackRecord {
-            decompression_output_callback: Some(decompression_output_callback),
-            decompression_output_ref_con: sink.as_ptr().cast::<c_void>(),
-        };
-
-        let mut session: VTDecompressionSessionRef = ptr::null_mut();
-        // SAFETY: All pointers are valid for the duration of this call;
-        // `callback_record` is copied by `VTDecompressionSessionCreate`, and
-        // `sink` stays alive until after `VTDecompressionSessionInvalidate`.
-        let status = unsafe {
-            VTDecompressionSessionCreate(
-                ptr::null(),
-                format_desc.as_ptr(),
-                decoder_spec.as_ptr(),
-                dest_attrs.as_ptr(),
-                &raw const callback_record,
-                &raw mut session,
-            )
-        };
-        if status != 0 || session.is_null() {
-            // SAFETY: Session creation failed so VideoToolbox holds no reference to `sink`.
-            unsafe { drop(Box::from_raw(sink_raw)) };
-            return Err(format!(
-                "VTDecompressionSessionCreate failed (OSStatus {status})"
-            ));
-        }
 
         // Transfer ownership of `format_desc` into `Self` without running `CfRef::drop`.
         let format_desc_ptr = format_desc.as_ptr();
@@ -770,6 +715,7 @@ impl HwDecoder {
         Ok(Self {
             session,
             format_desc: format_desc_ptr,
+            codec,
             sink,
             length_size: 4,
             reorder: BinaryHeap::new(),
@@ -872,6 +818,69 @@ impl HwDecoder {
         out
     }
 
+    /// Rebuilds the VideoToolbox session if an H.264 AVCC sample carries an
+    /// in-band SPS (NAL 7) or PPS (NAL 8) that differs from the active format
+    /// description (e.g. an updated VUI colour matrix or resolution).
+    fn maybe_update_h264_params(
+        &mut self,
+        normalized: &[u8],
+    ) -> Result<(Vec<(i64, DecodedFrame)>, bool), String> {
+        let Codec::H264 { sps, pps } = &self.codec else {
+            return Ok((Vec::new(), true));
+        };
+        let mut new_sps: Option<&[u8]> = None;
+        let mut new_pps: Option<&[u8]> = None;
+        let mut has_non_param = false;
+        let mut rest = normalized;
+        while rest.len() >= 4 {
+            let len = u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
+            rest = &rest[4..];
+            if len == 0 || len > rest.len() {
+                break;
+            }
+            let nal = &rest[..len];
+            rest = &rest[len..];
+            match nal[0] & 0x1F {
+                7 => new_sps = Some(nal),
+                8 => new_pps = Some(nal),
+                _ => has_non_param = true,
+            }
+        }
+        let sps_changed = new_sps.is_some_and(|nal| nal != sps.as_slice());
+        let pps_changed = new_pps.is_some_and(|nal| nal != pps.as_slice());
+        if !sps_changed && !pps_changed {
+            return Ok((Vec::new(), has_non_param));
+        }
+
+        let next_codec = Codec::H264 {
+            sps: new_sps.map_or_else(|| sps.clone(), ToOwned::to_owned),
+            pps: new_pps.map_or_else(|| pps.clone(), ToOwned::to_owned),
+        };
+        let new_format_desc = create_format_description(&next_codec)?;
+        let new_session = create_decompression_session(new_format_desc.as_ptr(), self.sink)?;
+
+        // SAFETY: Drain and invalidate the previous session before releasing it.
+        unsafe {
+            let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session);
+            VTDecompressionSessionInvalidate(self.session);
+            CFRelease(self.session.cast_const());
+            CFRelease(self.format_desc);
+        }
+        let pre_frames = {
+            // SAFETY: `self.sink` is alive for the entire lifetime of `self`.
+            let sink = unsafe { self.sink.as_ref() };
+            let mut guard = sink.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.last_error = None;
+            std::mem::take(&mut guard.frames)
+        };
+
+        self.session = new_session;
+        self.format_desc = new_format_desc.as_ptr();
+        std::mem::forget(new_format_desc);
+        self.codec = next_codec;
+        Ok((pre_frames, has_non_param))
+    }
+
     /// Submits one normalized 4-byte length-prefixed sample synchronously to
     /// VideoToolbox and returns all frames delivered to the callback.
     fn decode_sample_raw(
@@ -880,6 +889,10 @@ impl HwDecoder {
         pts_us: i64,
     ) -> Result<Vec<(i64, DecodedFrame)>, String> {
         let normalized = normalize_length_prefixed(sample, self.length_size)?;
+        let (mut frames, has_non_param) = self.maybe_update_h264_params(&normalized)?;
+        if !has_non_param {
+            return Ok(frames);
+        }
         let sample_buf = create_sample_buffer(self.format_desc, &normalized, pts_us)?;
 
         {
@@ -921,7 +934,7 @@ impl HwDecoder {
         let sink = unsafe { self.sink.as_ref() };
         let mut guard = sink.state.lock().unwrap_or_else(|p| p.into_inner());
         let error = guard.last_error.take();
-        let frames = std::mem::take(&mut guard.frames);
+        let decoded = std::mem::take(&mut guard.frames);
         drop(guard);
 
         if let Some(cb_status) = error {
@@ -929,6 +942,7 @@ impl HwDecoder {
                 "VideoToolbox decode callback error (OSStatus {cb_status})"
             ));
         }
+        frames.extend(decoded);
         Ok(frames)
     }
 }
@@ -946,6 +960,53 @@ impl Drop for HwDecoder {
             drop(Box::from_raw(self.sink.as_ptr()));
         }
     }
+}
+
+/// Creates a hardware-accelerated `VTDecompressionSession` outputting 32-bit
+/// BGRA frames into `sink`.
+fn create_decompression_session(
+    format_desc: CMVideoFormatDescriptionRef,
+    sink: NonNull<DecoderSink>,
+) -> Result<VTDecompressionSessionRef, String> {
+    let decoder_spec = {
+        // SAFETY: Both keys and values are valid CoreFoundation globals.
+        unsafe {
+            cf_dictionary(
+                &[kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder],
+                &[kCFBooleanTrue],
+            )
+        }
+    }?;
+    let bgra_num = cf_number_i32(K_CV_PIXEL_FORMAT_TYPE_32BGRA as i32)?;
+    let dest_attrs = {
+        // SAFETY: Key is a valid CoreVideo global and value is an owned CFNumber.
+        unsafe { cf_dictionary(&[kCVPixelBufferPixelFormatTypeKey], &[bgra_num.as_ptr()]) }
+    }?;
+    let callback_record = VTDecompressionOutputCallbackRecord {
+        decompression_output_callback: Some(decompression_output_callback),
+        decompression_output_ref_con: sink.as_ptr().cast::<c_void>(),
+    };
+
+    let mut session: VTDecompressionSessionRef = ptr::null_mut();
+    // SAFETY: All pointers are valid for the duration of this call;
+    // `callback_record` is copied by `VTDecompressionSessionCreate`, and
+    // `sink` stays alive until after `VTDecompressionSessionInvalidate`.
+    let status = unsafe {
+        VTDecompressionSessionCreate(
+            ptr::null(),
+            format_desc,
+            decoder_spec.as_ptr(),
+            dest_attrs.as_ptr(),
+            &raw const callback_record,
+            &raw mut session,
+        )
+    };
+    if status != 0 || session.is_null() {
+        return Err(format!(
+            "VTDecompressionSessionCreate failed (OSStatus {status})"
+        ));
+    }
+    Ok(session)
 }
 
 /// Creates a `CMVideoFormatDescription` from H.264 or HEVC parameter sets with
