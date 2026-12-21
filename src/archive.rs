@@ -516,22 +516,75 @@ const SEARCH_COLUMNS: &str = "chat, id, sender, sender_name, from_me, timestamp,
 /// never drawn.
 const BARE_COLUMNS: &str = "chat, id, sender, sender_name, from_me, timestamp, content, status, quoted, reactions, edited, NULL AS thumbnail, mentions, forwarded, delivered_at, read_at, history_order";
 
-/// The text a search matches, folded by [`SEARCH_KEY`] so case and accents
-/// do not matter: text, captions, file names, poll questions, contact names
-/// and places, one per line. `Content::text_matching` previews from the same
-/// fields.
-const SEARCHED_TEXT: &str = "search_key(
-    coalesce(json_extract(content, '$.text'), '') || char(10) ||
-    coalesce(json_extract(content, '$.caption'), '') || char(10) ||
-    coalesce(json_extract(content, '$.file_name'), '') || char(10) ||
-    coalesce(json_extract(content, '$.question'), '') || char(10) ||
-    coalesce(json_extract(content, '$.display_name'), '') || char(10) ||
-    coalesce(json_extract(content, '$.name'), '')
-)";
+/// `meta` key and schema version of the `messages_fts` trigram index.
+const MESSAGES_FTS_VERSION_KEY: &str = "messages_fts_version";
+const MESSAGES_FTS_VERSION: &str = "1";
+
+/// JSON paths inside `messages.content` that search inspects, kept in sync
+/// with `Content::text_matching`.
+const SEARCHED_FIELDS: [&str; 6] = [
+    "$.text",
+    "$.caption",
+    "$.file_name",
+    "$.question",
+    "$.display_name",
+    "$.name",
+];
 
 /// The SQL function that folds text as [`crate::util::search_key`] does, so
 /// "voce" finds "Você" in the archive as it does in the chat list.
 const SEARCH_KEY: &str = "search_key";
+
+/// The text a search matches, folded by [`SEARCH_KEY`] so case and accents
+/// do not matter: text, captions, file names, poll questions, contact names
+/// and places, one per line. `Content::text_matching` previews from the same
+/// fields.
+fn searched_text_expr(column: &str) -> String {
+    let parts = SEARCHED_FIELDS
+        .iter()
+        .map(|path| format!("coalesce(json_extract({column}, '{path}'), '')"))
+        .collect::<Vec<_>>()
+        .join(" || char(10) || ");
+    format!("{SEARCH_KEY}({parts})")
+}
+
+/// Whether `column` is valid JSON carrying at least one non-empty searchable
+/// field, so stickers, voice notes, and captionless media stay out of
+/// `messages_fts`.
+fn has_searched_text_expr(column: &str) -> String {
+    let parts = SEARCHED_FIELDS
+        .iter()
+        .map(|path| format!("coalesce(json_extract({column}, '{path}'), '') != ''"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    format!("json_valid({column}) AND ({parts})")
+}
+
+/// Triggers that keep `messages_fts` in sync with `messages` on insert, edit,
+/// delete, chat clear, and chat removal.
+fn fts_triggers_sql() -> String {
+    let new_text = searched_text_expr("NEW.content");
+    let has_new_text = has_searched_text_expr("NEW.content");
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS messages_fts_insert AFTER INSERT ON messages
+         WHEN {has_new_text}
+         BEGIN
+             INSERT INTO messages_fts (rowid, body) VALUES (NEW.rowid, {new_text});
+         END;
+         CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages
+         BEGIN
+             DELETE FROM messages_fts WHERE rowid = OLD.rowid;
+         END;
+         CREATE TRIGGER IF NOT EXISTS messages_fts_update AFTER UPDATE OF content ON messages
+         WHEN OLD.content IS NOT NEW.content
+         BEGIN
+             DELETE FROM messages_fts WHERE rowid = OLD.rowid;
+             INSERT INTO messages_fts (rowid, body)
+             SELECT NEW.rowid, {new_text}
+             WHERE {has_new_text};
+         END;"
+    )
+}
 
 /// Returns the existing column names of `table` via a single `PRAGMA table_info`.
 fn table_columns(connection: &Connection, table: &str) -> Result<HashSet<String>> {
@@ -547,7 +600,9 @@ fn register_search_key(connection: &Connection) -> Result<()> {
     connection.create_scalar_function(
         SEARCH_KEY,
         1,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
         |context| {
             let text = context
                 .get_raw(0)
@@ -558,27 +613,90 @@ fn register_search_key(connection: &Connection) -> Result<()> {
     )
 }
 
-/// A `LIKE` pattern that finds `needle` anywhere, folded as the searched
-/// text is and with its wildcards taken as text, or `None` for a blank
-/// needle.
-fn search_pattern(needle: &str) -> Option<String> {
+/// The folded search key for `needle`, or `None` for a blank needle.
+fn folded_search_key(needle: &str) -> Option<String> {
     let needle = needle.trim();
     (!needle.is_empty()).then(|| {
         // A lone accent folds to nothing; kept as typed, it matches nothing
         // rather than every message.
         let key = crate::util::search_key(needle);
-        let key = if key.is_empty() {
+        if key.is_empty() {
             needle.to_owned()
         } else {
             key
-        };
-        format!(
-            "%{}%",
-            key.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        )
+        }
     })
+}
+
+/// A `LIKE` pattern that finds `key` anywhere, with its wildcards taken as text.
+fn like_pattern(key: &str) -> String {
+    format!(
+        "%{}%",
+        key.replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_")
+    )
+}
+
+/// An FTS5 `trigram` literal phrase query for `key`, when `key` has at least
+/// three Unicode scalar values (the minimum length a trigram index matches).
+///
+/// Escaping `"` as `""` and wrapping in `"..."` keeps FTS5 operators (`AND`,
+/// `OR`, `NOT`, `NEAR`, `*`, `^`, `:`, `+`, `-`) literal.
+fn fts_trigram_query(key: &str) -> Option<String> {
+    (!key.contains('\0') && key.chars().count() >= 3)
+        .then(|| format!("\"{}\"", key.replace('"', "\"\"")))
+}
+
+fn search_messages_sql(use_fts: bool) -> String {
+    let searched = searched_text_expr("content");
+    if use_fts {
+        format!(
+            "SELECT {SEARCH_COLUMNS}
+             FROM messages
+             WHERE rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?1)
+               AND json_valid(content)
+               AND {searched} LIKE ?2 ESCAPE '\\'
+             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
+             LIMIT ?3"
+        )
+    } else {
+        format!(
+            "SELECT {SEARCH_COLUMNS}
+             FROM messages
+             WHERE json_valid(content) AND {searched} LIKE ?1 ESCAPE '\\'
+             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
+             LIMIT ?2"
+        )
+    }
+}
+
+fn search_chat_messages_sql(use_fts: bool) -> String {
+    let searched = searched_text_expr("content");
+    if use_fts {
+        format!(
+            "SELECT {SEARCH_COLUMNS}
+             FROM messages
+             WHERE chat = ?1 AND timestamp >= ?2 AND timestamp < ?3
+               AND rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?4)
+               AND json_valid(content)
+               AND json_extract(content, '$.kind') != 'disappearing_timer'
+               AND {searched} LIKE ?5 ESCAPE '\\'
+             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
+             LIMIT ?6"
+        )
+    } else {
+        format!(
+            "SELECT {SEARCH_COLUMNS}
+             FROM messages
+             WHERE chat = ?1 AND timestamp >= ?2 AND timestamp < ?3
+               AND json_valid(content)
+               AND json_extract(content, '$.kind') != 'disappearing_timer'
+               AND (?4 IS NULL OR {searched} LIKE ?4 ESCAPE '\\')
+             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
+             LIMIT ?5"
+        )
+    }
 }
 
 /// A message from a row of [`SEARCH_COLUMNS`].
@@ -770,10 +888,56 @@ impl Archive {
         }
         connection.execute_batch(broadcast_lists::INDEX)?;
         connection.execute_batch(UNREAD_MENTION_INDEXES)?;
+        Self::prepare_fts(&connection)?;
         favorites::adopt_local_marks(&connection)?;
         Self::prune_receipts(&connection)?;
         connection.execute_batch("PRAGMA optimize = 0x10012;")?;
         Ok(Self { connection })
+    }
+
+    /// Creates the FTS5 trigram index and its sync triggers, backfilling
+    /// existing messages once inside a savepoint when missing or outdated.
+    fn prepare_fts(connection: &Connection) -> Result<()> {
+        let has_table: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'messages_fts')",
+            [],
+            |row| row.get(0),
+        )?;
+        let version: Option<String> = connection
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                params![MESSAGES_FTS_VERSION_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if has_table && version.as_deref() == Some(MESSAGES_FTS_VERSION) {
+            connection.execute_batch(&fts_triggers_sql())?;
+            return Ok(());
+        }
+
+        let batch = Batch::begin(connection)?;
+        batch.execute_batch(
+            "DROP TABLE IF EXISTS messages_fts;
+             CREATE VIRTUAL TABLE messages_fts USING fts5(body, tokenize='trigram');",
+        )?;
+        batch.execute_batch(&fts_triggers_sql())?;
+        let searched = searched_text_expr("content");
+        let has_text = has_searched_text_expr("content");
+        batch.execute(
+            &format!(
+                "INSERT INTO messages_fts (rowid, body)
+                 SELECT rowid, {searched}
+                 FROM messages
+                 WHERE {has_text}"
+            ),
+            [],
+        )?;
+        batch.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![MESSAGES_FTS_VERSION_KEY, MESSAGES_FTS_VERSION],
+        )?;
+        batch.commit()
     }
 
     /// Creates a chat or replaces a phone-number title with a better name. A
@@ -2313,23 +2477,35 @@ impl Archive {
     ) -> Result<Vec<Message>> {
         // Concrete bounds rather than `?2 IS NULL OR ...`, so SQLite walks the
         // `(chat, timestamp)` index over just the range.
-        let sql = format!(
-            "SELECT {SEARCH_COLUMNS}
-             FROM messages
-             WHERE chat = ?1 AND timestamp >= ?2 AND timestamp < ?3
-             AND json_valid(content)
-             AND json_extract(content, '$.kind') != 'disappearing_timer'
-             AND (?4 IS NULL OR {SEARCHED_TEXT} LIKE ?4 ESCAPE '\\')
-             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
-             LIMIT ?5"
-        );
+        let from = from.unwrap_or(i64::MIN);
+        let until = until.unwrap_or(i64::MAX);
+        let key = folded_search_key(needle);
+        if let Some(ref key) = key
+            && let Some(fts_query) = fts_trigram_query(key)
+        {
+            let sql = search_chat_messages_sql(true);
+            let mut statement = self.connection.prepare(&sql)?;
+            let rows = statement.query_map(
+                params![
+                    chat,
+                    from,
+                    until,
+                    fts_query,
+                    like_pattern(key),
+                    limit as i64
+                ],
+                searched_message,
+            )?;
+            return rows.collect();
+        }
+        let sql = search_chat_messages_sql(false);
         let mut statement = self.connection.prepare(&sql)?;
         let rows = statement.query_map(
             params![
                 chat,
-                from.unwrap_or(i64::MIN),
-                until.unwrap_or(i64::MAX),
-                search_pattern(needle),
+                from,
+                until,
+                key.as_deref().map(like_pattern),
                 limit as i64
             ],
             searched_message,
@@ -2396,18 +2572,22 @@ impl Archive {
     /// Searches visible message text, filenames, polls, contacts, and places,
     /// ignoring case and accents as the chat list's search does.
     pub fn search_messages(&self, needle: &str, limit: usize) -> Result<Vec<Message>> {
-        let sql = format!(
-            "SELECT {SEARCH_COLUMNS}
-             FROM messages
-             WHERE json_valid(content) AND {SEARCHED_TEXT} LIKE ?1 ESCAPE '\\'
-             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC, rowid DESC
-             LIMIT ?2"
-        );
+        let Some(key) = folded_search_key(needle) else {
+            return Ok(Vec::new());
+        };
+        if let Some(fts_query) = fts_trigram_query(&key) {
+            let sql = search_messages_sql(true);
+            let mut statement = self.connection.prepare(&sql)?;
+            let rows = statement.query_map(
+                params![fts_query, like_pattern(&key), limit as i64],
+                searched_message,
+            )?;
+            return rows.collect();
+        }
+        let sql = search_messages_sql(false);
         let mut statement = self.connection.prepare(&sql)?;
-        let rows = statement.query_map(
-            params![search_pattern(needle), limit as i64],
-            searched_message,
-        )?;
+        let rows =
+            statement.query_map(params![like_pattern(&key), limit as i64], searched_message)?;
         rows.collect()
     }
 
