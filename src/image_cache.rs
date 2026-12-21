@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 /// Decoded pixels kept resident, in bytes. Anything the current frame drew is
 /// always kept, so this only bounds what has scrolled away. A count would
 /// hold a hundred small thumbnails and a hundred full photos alike.
-const BUDGET: usize = 48 * 1024 * 1024;
+pub(crate) const BUDGET: usize = 48 * 1024 * 1024;
 
 /// What an image counts against [`BUDGET`] until its decoder reports its size
 /// ([`sized`]): one still loading, or one decoded by egui_extras' own loaders
@@ -88,6 +88,52 @@ pub fn touch(ctx: &egui::Context, uri: &str) {
         None => {
             entries.insert(uri.to_owned(), Entry::new(frame, false));
         }
+    }
+}
+
+/// Whether `uri` is currently tracked as resident in the image cache, without
+/// updating its recency or triggering a load.
+pub(crate) fn is_resident(ctx: &egui::Context, uri: &str) -> bool {
+    ctx.data(|data| data.get_temp::<Registry>(egui::Id::unique("image-cache")))
+        .is_some_and(|registry| {
+            registry
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(uri)
+        })
+}
+
+/// Returns a resident scaled copy of `file_uri` (preferring the largest decoded
+/// copy, then the most recently drawn), without updating its recency or
+/// triggering a load.
+pub(crate) fn resident_scaled(ctx: &egui::Context, file_uri: &str) -> Option<String> {
+    ctx.data(|data| data.get_temp::<Registry>(egui::Id::unique("image-cache")))
+        .and_then(|registry| {
+            registry
+                .0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter(|(key, _)| {
+                    crate::bounded_image::file_of(key) == file_uri && key.as_str() != file_uri
+                })
+                .max_by_key(|(_, entry)| (entry.bytes.unwrap_or(0), entry.frame))
+                .map(|(key, _)| key.clone())
+        })
+}
+
+/// Drops `uri` from the residency table without clearing loader-side caches,
+/// so a failed prefetch is neither pinned nor retried against disk every frame.
+pub(crate) fn untrack(ctx: &egui::Context, uri: &str) {
+    if let Some(registry) =
+        ctx.data(|data| data.get_temp::<Registry>(egui::Id::unique("image-cache")))
+    {
+        registry
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(uri);
     }
 }
 
@@ -368,5 +414,53 @@ mod tests {
         );
         assert_eq!(allocated(&ctx), shown - 8);
         empty.textures_delta.clear();
+    }
+
+    #[test]
+    fn is_resident_and_untrack_reflect_cache_membership() {
+        let ctx = context();
+        let u = uri(42);
+        assert!(!is_resident(&ctx, &u));
+
+        include(&ctx, &u, b"image bytes");
+        assert!(is_resident(&ctx, &u));
+
+        untrack(&ctx, &u);
+        assert!(
+            !is_resident(&ctx, &u),
+            "untrack removes residency without forgetting loader caches"
+        );
+        assert!(
+            registered(&ctx, &u),
+            "loader state remains intact after untrack"
+        );
+
+        touch(&ctx, &u);
+        assert!(is_resident(&ctx, &u));
+        forget(&ctx, &u);
+        assert!(!is_resident(&ctx, &u));
+        assert!(!registered(&ctx, &u));
+    }
+
+    #[test]
+    fn resident_scaled_finds_the_best_scaled_copy_for_a_file() {
+        let ctx = context();
+        let path = std::path::Path::new("/media/card.jpg");
+        let file = crate::util::image_uri(path);
+        assert_eq!(resident_scaled(&ctx, &file), None);
+
+        // Full file URI alone does not match as a scaled copy.
+        touch(&ctx, &file);
+        assert_eq!(resident_scaled(&ctx, &file), None);
+
+        let small = crate::bounded_image::scaled_uri(path, egui::vec2(140.0, 80.0), 1.0);
+        let carousel = crate::bounded_image::scaled_uri(path, egui::vec2(280.0, 156.8), 1.0);
+        touch(&ctx, &small);
+        sized(&ctx, &small, 140 * 80 * 4);
+        assert_eq!(resident_scaled(&ctx, &file), Some(small.clone()));
+
+        touch(&ctx, &carousel);
+        sized(&ctx, &carousel, 280 * 157 * 4);
+        assert_eq!(resident_scaled(&ctx, &file), Some(carousel));
     }
 }
