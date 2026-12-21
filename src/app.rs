@@ -1212,6 +1212,10 @@ pub struct App {
     /// Sleep and wake as the system reports them. Tests and demo runs get a
     /// fixed one that reads nothing from the machine.
     power: fastframe_power::Power,
+    /// macOS sleep and wake notifications from `NSWorkspace`. Tests and demo
+    /// runs read none.
+    #[cfg(target_os = "macos")]
+    macos_power: Option<crate::macos_power::Monitor>,
     /// The desktop portal's light or dark preference, which winit does not
     /// report on Linux. Tests and demo runs read none.
     #[cfg(target_os = "linux")]
@@ -1476,6 +1480,10 @@ pub struct ComposerMention {
 impl Pending {
     /// Whether the composer can preview the file as an image.
     pub fn is_picture_file(path: &std::path::Path) -> bool {
+        #[cfg(target_os = "macos")]
+        if crate::macos_photo::is_heic_path(path) {
+            return true;
+        }
         mime_guess2::from_path(path)
             .first()
             .is_some_and(|mime| mime.type_() == "image")
@@ -1750,6 +1758,13 @@ impl App {
             .ok();
         let power_waker = waker.clone();
         app.power = fastframe_power::Power::spawn(move || power_waker.wake());
+        #[cfg(target_os = "macos")]
+        {
+            let macos_power_waker = waker.clone();
+            app.macos_power = Some(crate::macos_power::Monitor::spawn(move || {
+                macos_power_waker.wake()
+            }));
+        }
         #[cfg(target_os = "linux")]
         {
             let appearance_waker = waker.clone();
@@ -2107,6 +2122,8 @@ impl App {
             account_wheeled: None,
             tray_colour_checked: None,
             power: fastframe_power::Power::fixed(Default::default()),
+            #[cfg(target_os = "macos")]
+            macos_power: None,
             #[cfg(target_os = "linux")]
             system_appearance: None,
             #[cfg(test)]
@@ -12033,10 +12050,9 @@ impl App {
     }
 
     /// Answers the system's sleep and wake. Every account reconnects its link
-    /// after a wake (Linux and Windows report it; macOS does not yet, so
-    /// there the worker's link watch notices the sleep on its own). Settings
-    /// waiting for their debounced save are saved before the machine sleeps
-    /// or the session ends.
+    /// after a wake (Linux and Windows via `fastframe-power`, macOS via
+    /// `NSWorkspace` notifications). Settings waiting for their debounced save
+    /// are saved before the machine sleeps or the session ends.
     fn handle_power(&mut self) {
         for event in self.power.events() {
             match event {
@@ -12053,6 +12069,26 @@ impl App {
                     }
                 }
                 _ => {}
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(events) = self
+            .macos_power
+            .as_ref()
+            .map(crate::macos_power::Monitor::poll)
+        {
+            for event in events {
+                match event {
+                    crate::macos_power::Event::Suspending => {
+                        self.save_state();
+                        self.files.flush(Duration::from_millis(1500));
+                    }
+                    crate::macos_power::Event::Resumed => {
+                        for account in &self.accounts {
+                            account.backend.send(Command::Resumed);
+                        }
+                    }
+                }
             }
         }
     }

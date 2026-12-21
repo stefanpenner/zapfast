@@ -566,9 +566,114 @@ fn tile_picture(size: (usize, usize)) -> (usize, usize) {
     crate::camera::fit_even(size, TILE_PICTURE)
 }
 
+/// Video decoder backend for a remote call participant: VideoToolbox hardware
+/// on macOS with seamless `openh264` fallback, and `openh264` elsewhere.
+enum RemoteDecoder {
+    #[cfg(target_os = "macos")]
+    Hw(crate::macos_video::AnnexBHwDecoder),
+    Sw(openh264::decoder::Decoder),
+}
+
+/// Decoded video frame paired with its raw unscaled pixel dimensions.
+type DecodedVideo = Option<((usize, usize), ColorImage)>;
+
+impl RemoteDecoder {
+    fn new() -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            Some(Self::Hw(crate::macos_video::AnnexBHwDecoder::new()))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            openh264::decoder::Decoder::new().ok().map(Self::Sw)
+        }
+    }
+
+    /// Decodes one Annex-B access unit and returns `((raw_width, raw_height), image)`
+    /// scaled to tile size when `is_group` is set and rotated clockwise by `turns`.
+    fn decode(
+        &mut self,
+        data: &[u8],
+        is_group: bool,
+        turns: u8,
+    ) -> std::result::Result<DecodedVideo, String> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::Hw(hw) => match hw.decode(data) {
+                Ok(Some(frame)) => {
+                    let (width, height) = (frame.width as usize, frame.height as usize);
+                    if width == 0 || height == 0 {
+                        return Ok(None);
+                    }
+                    let out = if is_group {
+                        tile_picture((width, height))
+                    } else {
+                        (width, height)
+                    };
+                    Ok(frame
+                        .to_color_image_fitted(out.0 as u32, out.1 as u32, turns)
+                        .map(|image| ((width, height), image)))
+                }
+                Ok(None) => Ok(None),
+                Err(hw_error) => {
+                    // Only switch permanently to software if openh264 can decode
+                    // this frame; a corrupted network packet should stay on
+                    // hardware and trigger a keyframe request instead.
+                    if let Ok(mut sw) = openh264::decoder::Decoder::new()
+                        && let Ok(Some(decoded)) = decode_sw(&mut sw, data, is_group, turns)
+                    {
+                        log::debug!(
+                            "[CALL] macOS VideoToolbox remote decoder failed ({hw_error}); switched to openh264"
+                        );
+                        *self = Self::Sw(sw);
+                        return Ok(Some(decoded));
+                    }
+                    Err(hw_error)
+                }
+            },
+            Self::Sw(sw) => decode_sw(sw, data, is_group, turns),
+        }
+    }
+}
+
+fn decode_sw(
+    sw: &mut openh264::decoder::Decoder,
+    data: &[u8],
+    is_group: bool,
+    turns: u8,
+) -> std::result::Result<DecodedVideo, String> {
+    use openh264::formats::YUVSource as _;
+
+    match sw.decode(data) {
+        Ok(Some(decoded)) => {
+            let (width, height) = decoded.dimensions();
+            if width == 0 || height == 0 {
+                return Ok(None);
+            }
+            let out = if is_group {
+                tile_picture((width, height))
+            } else {
+                (width, height)
+            };
+            let image = crate::video::rgb_image(
+                decoded.y(),
+                decoded.u(),
+                decoded.v(),
+                decoded.strides(),
+                (width, height),
+                out,
+                turns,
+            );
+            Ok(Some(((width, height), image)))
+        }
+        Ok(None) => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 /// One sender's picture being decoded.
 struct RemoteStream {
-    decoder: openh264::decoder::Decoder,
+    decoder: RemoteDecoder,
     /// Whether a keyframe has arrived, which is where a decoder can start.
     started: bool,
     waiting: FirstKeyframe,
@@ -1100,9 +1205,17 @@ impl SendPlan {
     }
 }
 
+/// Video encoder backend for outgoing calls: VideoToolbox hardware on macOS
+/// with seamless `openh264` fallback, and `openh264` elsewhere.
+enum EncoderBackend {
+    #[cfg(target_os = "macos")]
+    Hw(crate::macos_video::HwEncoder),
+    Sw(Box<openh264::encoder::Encoder>),
+}
+
 /// The encoder for one step of picture size and frame rate, and the rate it runs at.
 struct CameraEncoder {
-    encoder: openh264::encoder::Encoder,
+    encoder: EncoderBackend,
     /// The rate the encoder was last moved to; `None` until the first frame has initialised it.
     applied: Option<u32>,
     wanted: u32,
@@ -1111,12 +1224,44 @@ struct CameraEncoder {
 }
 
 impl CameraEncoder {
-    /// Built at the step's ceiling. openh264 takes its rate limit from the configuration when the
-    /// first frame initialises it, and a rate set later cannot pass that limit, so the wanted rate
-    /// is applied once the encoder is running and can then move anywhere under the ceiling.
-    fn new(plan: &SendPlan) -> std::result::Result<Self, openh264::Error> {
+    /// Uses macOS VideoToolbox hardware encoding when available, falling back
+    /// to `openh264`.
+    ///
+    /// For `openh264`, the encoder is built at the step's ceiling: openh264
+    /// takes its rate limit from the configuration when the first frame
+    /// initialises it, and a rate set later cannot pass that limit, so the
+    /// wanted rate is applied once the encoder is running and can then move
+    /// anywhere under the ceiling.
+    fn new(plan: &SendPlan) -> std::result::Result<Self, String> {
+        #[cfg(target_os = "macos")]
+        {
+            let width = plan.size.0 as u32;
+            let height = plan.size.1 as u32;
+            let fps = plan.sent_fps().round().clamp(1.0, f64::from(VIDEO_FPS)) as u32;
+            match crate::macos_video::HwEncoder::new(width, height, fps, plan.setting.bitrate) {
+                Ok(hw) => {
+                    log::info!(
+                        "[CALL] using macOS VideoToolbox H.264 encoder ({width}x{height} @ {fps} fps)"
+                    );
+                    return Ok(Self {
+                        encoder: EncoderBackend::Hw(hw),
+                        applied: Some(plan.setting.bitrate),
+                        wanted: plan.setting.bitrate,
+                        refused: false,
+                    });
+                }
+                Err(error) => {
+                    log::warn!(
+                        "[CALL] macOS VideoToolbox H.264 encoder unavailable ({error}); falling back to openh264"
+                    );
+                }
+            }
+        }
         Ok(Self {
-            encoder: video_encoder(plan.sent_fps(), plan.setting.tier().max_bitrate)?,
+            encoder: EncoderBackend::Sw(Box::new(
+                video_encoder(plan.sent_fps(), plan.setting.tier().max_bitrate)
+                    .map_err(|error| error.to_string())?,
+            )),
             applied: None,
             wanted: plan.setting.bitrate,
             refused: false,
@@ -1133,18 +1278,37 @@ impl CameraEncoder {
         &mut self,
         planes: &Yuv420<'_>,
         keyframe: bool,
-    ) -> std::result::Result<Vec<u8>, openh264::Error> {
-        if keyframe {
-            self.encoder.force_intra_frame();
-        }
+    ) -> std::result::Result<Vec<u8>, String> {
         let mut unit = vec![0x00, 0x00, 0x00, 0x01, 0x09, 0xF0];
-        self.encoder.encode(planes)?.write_vec(&mut unit);
-        if self.applied != Some(self.wanted) {
-            if set_encoder_bitrate(&mut self.encoder, self.wanted) {
-                self.applied = Some(self.wanted);
-            } else if !self.refused {
-                self.refused = true;
-                log::warn!("[CALL] the camera encoder would not change its bitrate");
+        match &mut self.encoder {
+            #[cfg(target_os = "macos")]
+            EncoderBackend::Hw(hw) => {
+                if self.applied != Some(self.wanted) {
+                    if hw.set_bitrate(self.wanted) {
+                        self.applied = Some(self.wanted);
+                    } else if !self.refused {
+                        self.refused = true;
+                        log::warn!("[CALL] the camera encoder would not change its bitrate");
+                    }
+                }
+                let encoded = hw.encode_i420(planes.y, planes.u, planes.v, keyframe)?;
+                unit.extend_from_slice(&encoded);
+            }
+            EncoderBackend::Sw(sw) => {
+                if keyframe {
+                    sw.force_intra_frame();
+                }
+                sw.encode(planes)
+                    .map_err(|error| error.to_string())?
+                    .write_vec(&mut unit);
+                if self.applied != Some(self.wanted) {
+                    if set_encoder_bitrate(sw, self.wanted) {
+                        self.applied = Some(self.wanted);
+                    } else if !self.refused {
+                        self.refused = true;
+                        log::warn!("[CALL] the camera encoder would not change its bitrate");
+                    }
+                }
             }
         }
         Ok(unit)
@@ -1419,8 +1583,6 @@ fn decode_remote(
     let spawned = std::thread::Builder::new()
         .name("zapfast-remote-video".to_owned())
         .spawn(move || {
-            use openh264::formats::YUVSource as _;
-
             let mut streams: std::collections::HashMap<Option<Jid>, RemoteStream> =
                 std::collections::HashMap::new();
             // The order the senders began in, so the cap lets go of the oldest stream.
@@ -1446,7 +1608,7 @@ fn decode_remote(
                 }
                 let key = frame.sender.as_ref().map(Jid::to_non_ad);
                 if !streams.contains_key(&key) {
-                    let Ok(decoder) = openh264::decoder::Decoder::new() else {
+                    let Some(decoder) = RemoteDecoder::new() else {
                         log::error!("[CALL] remote video decoder could not start");
                         return;
                     };
@@ -1495,34 +1657,17 @@ fn decode_remote(
                     );
                 }
                 let turns = crate::video::orientation_turns(orientation);
-                match stream.decoder.decode(&frame.data) {
-                    Ok(Some(decoded)) => {
-                        let (width, height) = decoded.dimensions();
-                        if width == 0 || height == 0 {
-                            continue;
-                        }
+                // A member's picture fills a tile of a grid, never the window, so it is
+                // converted at a tile's size: a dozen full pictures a frame would be more
+                // than the interface thread can upload.
+                match stream.decoder.decode(&frame.data, key.is_some(), turns) {
+                    Ok(Some(((width, height), image))) => {
                         diag.counters.decoded();
                         if (width, height) != size {
                             size = (width, height);
                             log::info!("[CALL] the peer's video decodes at {width}x{height}");
                         }
-                        // A member's picture fills a tile of a grid, never the window, so it is
-                        // converted at a tile's size: a dozen full pictures a frame would be more
-                        // than the interface thread can upload.
-                        let out = if key.is_some() {
-                            tile_picture((width, height))
-                        } else {
-                            (width, height)
-                        };
-                        let image = Arc::new(crate::video::rgb_image(
-                            decoded.y(),
-                            decoded.u(),
-                            decoded.v(),
-                            decoded.strides(),
-                            (width, height),
-                            out,
-                            turns,
-                        ));
+                        let image = Arc::new(image);
                         let tick = match key {
                             Some(sender) => VideoTick::RemoteFrom { sender, image },
                             None => VideoTick::Remote(image),
@@ -4633,7 +4778,7 @@ mod tests {
     /// peer no keyframe: the encoder keeps sending delta frames, only smaller ones.
     #[test]
     fn the_camera_encoder_changes_its_rate_without_a_keyframe() {
-        let (width, height) = (320, 240);
+        let (width, height) = (640, 480);
         let plan = SendPlan::new(
             (width, height),
             20.0,
@@ -4680,6 +4825,45 @@ mod tests {
             slow * 2 < fast,
             "a quarter of the rate makes frames well under half the size: {slow} vs {fast}"
         );
+    }
+
+    #[test]
+    fn remote_decoder_decodes_full_tile_and_rotated_frames() {
+        let (width, height) = (1280, 720);
+        let plan = SendPlan::new(
+            (width, height),
+            20.0,
+            crate::video_rate::Setting {
+                bitrate: 700_000,
+                tier: 2,
+            },
+        );
+        let mut encoder = CameraEncoder::new(&plan).expect("the encoder starts");
+        let luma = vec![128u8; width * height];
+        let chroma = vec![128u8; (width / 2) * (height / 2)];
+        let planes = Yuv420 {
+            y: &luma,
+            u: &chroma,
+            v: &chroma,
+            size: (width, height),
+        };
+        let keyframe = encoder.encode(&planes, true).expect("keyframe encodes");
+        let delta = encoder.encode(&planes, false).expect("delta encodes");
+
+        let mut decoder = RemoteDecoder::new().expect("remote decoder starts");
+        let ((raw_w, raw_h), full) = decoder
+            .decode(&keyframe, false, 0)
+            .expect("keyframe decodes")
+            .expect("keyframe yields image");
+        assert_eq!((raw_w, raw_h), (width, height));
+        assert_eq!(full.resolution(), [width, height]);
+
+        let ((raw_w, raw_h), tile_rotated) = decoder
+            .decode(&delta, true, 1)
+            .expect("delta decodes")
+            .expect("delta yields image");
+        assert_eq!((raw_w, raw_h), (width, height));
+        assert_eq!(tile_rotated.resolution(), [TILE_PICTURE.1, TILE_PICTURE.0]);
     }
 
     /// The Cam Link that delivered 1080p50 is thinned to every third frame at every step, so what

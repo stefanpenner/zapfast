@@ -15784,7 +15784,13 @@ fn prepare_picture_bytes(bytes: Vec<u8>, mime: &str) -> Result<PreparedPicture, 
     let (decoded, orientation) = crate::bounded_image::decode_oriented(&bytes)?;
     let (width, height) = (decoded.width(), decoded.height());
     let thumbnail = thumbnail_jpeg(&decoded);
-    let jpeg = if mime == "image/jpeg" && orientation == image::metadata::Orientation::NoTransforms
+    #[cfg(target_os = "macos")]
+    let is_heic = crate::macos_photo::is_heic_bytes(&bytes);
+    #[cfg(not(target_os = "macos"))]
+    let is_heic = false;
+    let jpeg = if mime == "image/jpeg"
+        && !is_heic
+        && orientation == image::metadata::Orientation::NoTransforms
     {
         bytes
     } else {
@@ -15810,7 +15816,8 @@ async fn prepare_media(
     let is_picture = matches!(
         mime,
         "image/jpeg" | "image/png" | "image/webp" | "image/bmp" | "image/tiff"
-    );
+    ) || (cfg!(target_os = "macos")
+        && matches!(mime, "image/heic" | "image/heif"));
     if is_picture {
         let mime_owned = mime.to_owned();
         let PreparedPicture {

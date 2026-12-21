@@ -1270,6 +1270,66 @@ fn fitted(width: u32, height: u32, max_side: u32) -> (u32, u32) {
     )
 }
 
+#[cfg(target_os = "macos")]
+fn hevc_parameter_sets(hev1: &mp4::Hev1Box) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    const NAL_VPS: u8 = 32;
+    const NAL_SPS: u8 = 33;
+    const NAL_PPS: u8 = 34;
+
+    let mut vps = None;
+    let mut sps = None;
+    let mut pps = None;
+    for array in &hev1.hvcc.arrays {
+        let Some(first) = array.nalus.iter().find(|nalu| !nalu.data.is_empty()) else {
+            continue;
+        };
+        match array.nal_unit_type {
+            NAL_VPS if vps.is_none() => vps = Some(first.data.clone()),
+            NAL_SPS if sps.is_none() => sps = Some(first.data.clone()),
+            NAL_PPS if pps.is_none() => pps = Some(first.data.clone()),
+            _ => {}
+        }
+    }
+    Some((vps?, sps?, pps?))
+}
+
+/// Extracts hardware-decoder codec parameter sets and NAL length-prefix size
+/// from an H.264 (`avc1`) or HEVC (`hev1`) MP4 video track.
+#[cfg(target_os = "macos")]
+pub(crate) fn track_hw_codec(track: &mp4::Mp4Track) -> Option<(crate::macos_video::Codec, usize)> {
+    match track.media_type().ok()? {
+        mp4::MediaType::H264 => {
+            let sps = track.sequence_parameter_set().ok()?.to_vec();
+            let pps = track.picture_parameter_set().ok()?.to_vec();
+            if sps.is_empty() || pps.is_empty() {
+                return None;
+            }
+            let length_size = track
+                .trak
+                .mdia
+                .minf
+                .stbl
+                .stsd
+                .avc1
+                .as_ref()
+                .map_or(4, |avc1| {
+                    usize::from(avc1.avcc.length_size_minus_one & 0x03) + 1
+                });
+            Some((crate::macos_video::Codec::H264 { sps, pps }, length_size))
+        }
+        mp4::MediaType::H265 => {
+            let hev1 = track.trak.mdia.minf.stbl.stsd.hev1.as_ref()?;
+            let (vps, sps, pps) = hevc_parameter_sets(hev1)?;
+            let length_size = usize::from(hev1.hvcc.length_size_minus_one & 0x03) + 1;
+            Some((
+                crate::macos_video::Codec::Hevc { vps, sps, pps },
+                length_size,
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Decodes `path` from `from` and sends its frames until they run out or
 /// the receiver goes away. Errors name why the file cannot play here.
 fn decode(
@@ -1283,33 +1343,114 @@ fn decode(
     let size = file.metadata().map_err(|error| error.to_string())?.len();
     let mut mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size)
         .map_err(|error| format!("not a readable MP4: {error}"))?;
-    let (track_id, count, timeline, sps, pps, turns) = {
+    let (track_id, count, timeline, turns, avc_params) = {
         let track = mp4
             .tracks()
             .values()
             .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))
             .ok_or("no video track")?;
-        if track.media_type().ok() != Some(mp4::MediaType::H264) {
+        let media_type = track.media_type().map_err(|error| error.to_string())?;
+        #[cfg(target_os = "macos")]
+        let supported = matches!(media_type, mp4::MediaType::H264 | mp4::MediaType::H265);
+        #[cfg(not(target_os = "macos"))]
+        let supported = media_type == mp4::MediaType::H264;
+        if !supported {
+            #[cfg(target_os = "macos")]
+            return Err("not H.264 or HEVC".to_owned());
+            #[cfg(not(target_os = "macos"))]
             return Err("not H.264".to_owned());
         }
+        let avc_params = if media_type == mp4::MediaType::H264 {
+            Some((
+                track
+                    .sequence_parameter_set()
+                    .map_err(|error| error.to_string())?
+                    .to_vec(),
+                track
+                    .picture_parameter_set()
+                    .map_err(|error| error.to_string())?
+                    .to_vec(),
+            ))
+        } else {
+            None
+        };
+        let matrix = &track.trak.tkhd.matrix;
         (
             track.track_id(),
             track.sample_count(),
             Timeline::of(track),
-            track
-                .sequence_parameter_set()
-                .map_err(|error| error.to_string())?
-                .to_vec(),
-            track
-                .picture_parameter_set()
-                .map_err(|error| error.to_string())?
-                .to_vec(),
-            {
-                let matrix = &track.trak.tkhd.matrix;
-                quarter_turns(matrix.a, matrix.b, matrix.c, matrix.d)
-            },
+            quarter_turns(matrix.a, matrix.b, matrix.c, matrix.d),
+            avc_params,
         )
     };
+
+    #[cfg(target_os = "macos")]
+    {
+        let hw_spec = mp4
+            .tracks()
+            .values()
+            .find(|track| track.track_id() == track_id)
+            .and_then(track_hw_codec);
+        let hw_decoder = match hw_spec {
+            Some((codec, length_size)) => crate::macos_video::HwDecoder::new(codec)
+                .and_then(|decoder| decoder.with_length_size(length_size)),
+            None => Err("missing hardware decoder parameter sets".to_owned()),
+        };
+        match hw_decoder {
+            Ok(mut hw) => {
+                if frames.send(Delivery::Length(mp4.duration())).is_err() {
+                    return Ok(());
+                }
+                waker.wake();
+                let mut output = Output {
+                    from,
+                    turns,
+                    side,
+                    held: None,
+                    frames,
+                    waker,
+                };
+                for sample_id in timeline.first_sample(from)..=count {
+                    let Ok(Some(sample)) = mp4.read_sample(track_id, sample_id) else {
+                        break;
+                    };
+                    let pts = sample.start_time as i64 + i64::from(sample.rendering_offset);
+                    match hw.decode_avcc_sample(&sample.bytes, pts) {
+                        Ok(Some((frame_pts, frame))) => {
+                            let at = timeline.time(frame_pts);
+                            if !output.hw_frame(at, frame) {
+                                return Ok(());
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            log::debug!("VideoToolbox sample decode skipped: {error}");
+                        }
+                    }
+                }
+                for (frame_pts, frame) in hw.flush() {
+                    let at = timeline.time(frame_pts);
+                    if !output.hw_frame(at, frame) {
+                        return Ok(());
+                    }
+                }
+                if let Some(image) = output.held.take() {
+                    let _ = frames.send(Delivery::Frame(from, image));
+                }
+                return Ok(());
+            }
+            Err(error) => {
+                if avc_params.is_none() {
+                    return Err(format!("HEVC hardware decode unavailable: {error}"));
+                }
+                log::debug!(
+                    "VideoToolbox H.264 decoder unavailable ({error}); falling back to openh264"
+                );
+            }
+        }
+    }
+
+    let (sps, pps) = avc_params.ok_or_else(|| "not H.264".to_owned())?;
     if frames.send(Delivery::Length(mp4.duration())).is_err() {
         return Ok(());
     }
@@ -1391,10 +1532,10 @@ struct Output<'a> {
 impl Output<'_> {
     /// Sends a frame shown at `at`. Frames before the start only prime the
     /// decoder after a seek. Returns false once nobody is listening.
-    fn frame(&mut self, at: Duration, yuv: &openh264::decoder::DecodedYUV<'_>) -> bool {
+    fn emit(&mut self, at: Duration, build: impl FnOnce() -> Option<ColorImage>) -> bool {
         if at < self.from {
             if at + FRAME >= self.from {
-                self.held = picture(yuv, self.turns, self.side, self.matrix);
+                self.held = build();
             }
             return true;
         }
@@ -1404,12 +1545,23 @@ impl Output<'_> {
         {
             return false;
         }
-        let Some(image) = picture(yuv, self.turns, self.side, self.matrix) else {
+        let Some(image) = build() else {
             return true;
         };
         let sent = self.frames.send(Delivery::Frame(at, image)).is_ok();
         self.waker.wake();
         sent
+    }
+
+    fn frame(&mut self, at: Duration, yuv: &openh264::decoder::DecodedYUV<'_>) -> bool {
+        let (turns, side, matrix) = (self.turns, self.side, self.matrix);
+        self.emit(at, || picture(yuv, turns, side, matrix))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hw_frame(&mut self, at: Duration, frame: crate::macos_video::DecodedFrame) -> bool {
+        let (turns, side) = (self.turns, self.side);
+        self.emit(at, || frame.to_color_image(turns, side))
     }
 }
 

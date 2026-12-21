@@ -716,6 +716,38 @@ fn decode_mp4(path: &Path, limit: usize) -> Option<Decoded> {
     decode_mp4_from(std::io::BufReader::new(file), size, limit)
 }
 
+fn build_mp4_decoded(
+    images: Vec<ColorImage>,
+    times: &[i64],
+    timescale: u64,
+    shift: i64,
+    end: i64,
+    truncated: bool,
+) -> Option<Decoded> {
+    if images.is_empty() {
+        return None;
+    }
+    let delay = |ticks: i64| {
+        Duration::from_millis(
+            (u64::try_from(ticks.max(0)).unwrap_or(0) * 1000 / timescale).clamp(20, 1000),
+        )
+    };
+    let mut frames = Vec::with_capacity(images.len());
+    for (index, image) in images.into_iter().enumerate() {
+        let delay = if let Some(next) = times.get(index + 1) {
+            delay(next - times[index])
+        } else if truncated {
+            frames
+                .last()
+                .map_or(Duration::from_millis(20), |(_, delay)| *delay)
+        } else {
+            delay(end - (times[index] - shift))
+        };
+        frames.push((image, delay));
+    }
+    Some(Decoded { frames })
+}
+
 /// Decodes the video track of an MP4 of `size` bytes read from `reader`.
 fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
     reader: R,
@@ -723,22 +755,90 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
     limit: usize,
 ) -> Option<Decoded> {
     let mut mp4 = mp4::Mp4Reader::read_header(reader, size).ok()?;
-    let (track_id, timescale, shift, end, sps, pps, count) = {
+    let (track_id, timescale, shift, end, avc_params, count) = {
         let track = mp4
             .tracks()
             .values()
             .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))?;
+        let avc_params = if track.media_type().ok() == Some(mp4::MediaType::H264) {
+            match (
+                track.sequence_parameter_set().ok(),
+                track.picture_parameter_set().ok(),
+            ) {
+                (Some(sps), Some(pps)) if !sps.is_empty() && !pps.is_empty() => {
+                    Some((sps.to_vec(), pps.to_vec()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         (
             track.track_id(),
             u64::from(track.timescale().max(1)),
             edit_shift(track) as i64,
             track.duration(),
-            track.sequence_parameter_set().ok()?.to_vec(),
-            track.picture_parameter_set().ok()?.to_vec(),
+            avc_params,
             track.sample_count(),
         )
     };
     let end = (end.as_nanos() * u128::from(timescale) / 1_000_000_000) as i64;
+
+    #[cfg(target_os = "macos")]
+    if let Some((codec, length_size)) = mp4
+        .tracks()
+        .values()
+        .find(|track| track.track_id() == track_id)
+        .and_then(crate::video::track_hw_codec)
+    {
+        match crate::macos_video::HwDecoder::new(codec)
+            .and_then(|decoder| decoder.with_length_size(length_size))
+        {
+            Ok(mut hw) => {
+                let mut images = Vec::new();
+                let mut times: Vec<i64> = Vec::new();
+                let mut truncated = false;
+                for sample_id in 1..=count {
+                    if images.len() >= limit {
+                        truncated = true;
+                        break;
+                    }
+                    let Ok(Some(sample)) = mp4.read_sample(track_id, sample_id) else {
+                        break;
+                    };
+                    let pts = sample.start_time as i64 + i64::from(sample.rendering_offset);
+                    if let Ok(Some((frame_pts, frame))) = hw.decode_avcc_sample(&sample.bytes, pts)
+                        && let Some(image) = hw_frame_of(frame)
+                    {
+                        times.push(frame_pts);
+                        images.push(image);
+                    }
+                }
+                if !truncated {
+                    for (frame_pts, frame) in hw.flush() {
+                        if images.len() >= limit {
+                            truncated = true;
+                            break;
+                        }
+                        if let Some(image) = hw_frame_of(frame) {
+                            times.push(frame_pts);
+                            images.push(image);
+                        }
+                    }
+                }
+                if let Some(decoded) =
+                    build_mp4_decoded(images, &times, timescale, shift, end, truncated)
+                {
+                    return Some(decoded);
+                }
+            }
+            Err(error) => {
+                log::debug!("VideoToolbox animation decoder init failed: {error}");
+            }
+        }
+    }
+
+    let (sps, pps) = avc_params?;
     // Flushing after every packet, the default, breaks streams with
     // B-frames: the decoder then gives up at the first one. Reordered frames
     // come out on their own and the rest with `flush_remaining`.
@@ -787,29 +887,8 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
             }
         }
     }
-    if images.is_empty() {
-        return None;
-    }
     times.sort_unstable();
-    let delay = |ticks: i64| {
-        Duration::from_millis(
-            (u64::try_from(ticks.max(0)).unwrap_or(0) * 1000 / timescale).clamp(20, 1000),
-        )
-    };
-    let mut frames = Vec::with_capacity(images.len());
-    for (index, image) in images.into_iter().enumerate() {
-        let delay = if let Some(next) = times.get(index + 1) {
-            delay(next - times[index])
-        } else if truncated {
-            frames
-                .last()
-                .map_or(Duration::from_millis(20), |(_, delay)| *delay)
-        } else {
-            delay(end - (times[index] - shift))
-        };
-        frames.push((image, delay));
-    }
-    Some(Decoded { frames })
+    build_mp4_decoded(images, &times, timescale, shift, end, truncated)
 }
 
 /// What an MP4 says about itself, with a picture from its start: what the
@@ -831,7 +910,16 @@ pub(crate) fn poster(bytes: &[u8]) -> Option<Poster> {
         .tracks()
         .values()
         .find(|track| track.track_type().ok() == Some(mp4::TrackType::Video))?;
-    let (width, height) = (u32::from(track.width()), u32::from(track.height()));
+    let (width, height) = {
+        let (w, h) = (u32::from(track.width()), u32::from(track.height()));
+        if w > 0 && h > 0 {
+            (w, h)
+        } else if let Some(hev1) = track.trak.mdia.minf.stbl.stsd.hev1.as_ref() {
+            (u32::from(hev1.width), u32::from(hev1.height))
+        } else {
+            (w, h)
+        }
+    };
     let seconds = mp4.duration().as_secs_f64().round() as u32;
     // A second in, within what a sixty-frame clip costs to decode.
     let frames = (track.frame_rate().round() as usize).clamp(1, 60);
@@ -945,6 +1033,18 @@ fn frame_of(yuv: &openh264::decoder::DecodedYUV<'_>) -> Option<ColorImage> {
         )
     };
     Some(to_color_image(scaled))
+}
+
+/// Converts and scales one VideoToolbox decoded frame to at most [`MAX_WIDTH`] pixels wide.
+#[cfg(target_os = "macos")]
+fn hw_frame_of(frame: crate::macos_video::DecodedFrame) -> Option<ColorImage> {
+    if frame.width == 0 || frame.height == 0 {
+        return None;
+    }
+    let out_width = frame.width.min(MAX_WIDTH);
+    let out_height =
+        ((u64::from(frame.height) * u64::from(out_width) / u64::from(frame.width)) as u32).max(1);
+    frame.to_color_image_fitted(out_width, out_height, 0)
 }
 
 /// Media time an MP4's edit list starts showing from, in track time units.

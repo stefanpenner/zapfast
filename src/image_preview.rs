@@ -35,8 +35,13 @@ pub fn is_video(path: &Path) -> bool {
 ///
 /// The test is `can_view`, not "is an image": the viewer opens what the album
 /// holds, so a GIF, which the album leaves out, goes to the system viewer
-/// instead of opening a preview that has nothing to show.
+/// instead of opening a preview that has nothing to show. On macOS, native
+/// ImageIO also decodes `.heic`/`.heif` directly in the in-app preview.
 pub fn open_target(path: &Path, rendered: bool) -> OpenTarget {
+    #[cfg(target_os = "macos")]
+    if rendered && crate::macos_photo::is_heic_path(path) {
+        return OpenTarget::Preview;
+    }
     if rendered && can_view(path) {
         OpenTarget::Preview
     } else {
@@ -740,6 +745,22 @@ mod tests {
             open_target(Path::new("anim.gif"), true),
             OpenTarget::External
         );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                open_target(Path::new("photo.heic"), true),
+                OpenTarget::Preview
+            );
+            assert_eq!(
+                open_target(Path::new("photo.HEIF"), true),
+                OpenTarget::Preview
+            );
+            assert_eq!(
+                open_target(Path::new("photo.heic"), false),
+                OpenTarget::External
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
         assert_eq!(
             open_target(Path::new("photo.heic"), true),
             OpenTarget::External

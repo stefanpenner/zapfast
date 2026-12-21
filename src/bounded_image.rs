@@ -377,6 +377,8 @@ impl Decoders {
             std::thread::Builder::new()
                 .name(format!("zapfast::bounded_image::decoder-{index}"))
                 .spawn(move || {
+                    #[cfg(target_os = "macos")]
+                    crate::macos_photo::set_decoder_qos();
                     let mut scratch = Vec::new();
                     loop {
                         let job = receive
@@ -438,6 +440,8 @@ impl Decoders {
         unsafe {
             libc::malloc_trim(0);
         }
+        #[cfg(target_os = "macos")]
+        crate::macos_photo::trim_heap();
     }
 
     fn push(&self, job: Job) {
@@ -491,6 +495,18 @@ fn open_decoder<'a, R: std::io::BufRead + std::io::Seek + 'a>(
     Ok((decoder, orientation))
 }
 
+#[cfg(target_os = "macos")]
+fn macos_decoded_to_color_image(decoded: crate::macos_photo::DecodedRgba8) -> ColorImage {
+    ColorImage::from_rgba_premultiplied(
+        [decoded.width as usize, decoded.height as usize],
+        &decoded.rgba,
+    )
+    .with_source_size(egui::vec2(
+        decoded.source_width as f32,
+        decoded.source_height as f32,
+    ))
+}
+
 /// Decodes a still raster image, rejecting one that would allocate past the
 /// bound before reserving the buffer, applying EXIF orientation and ICC/CICP
 /// colour management, and scaling down once in linear light when `cover` or
@@ -504,6 +520,23 @@ fn decode_into(
     texture_side: u32,
     scratch: &mut Vec<u8>,
 ) -> Result<ColorImage, String> {
+    // Only local `file://` HEIC/HEIF photos use Apple's ImageIO (which the
+    // `image` crate does not decode). Untrusted zero-click `bytes://`
+    // thumbnails and all JPEG/PNG/WebP photos stay on the memory-safe pure-Rust
+    // decoder + ICC/CICP linear-light resampling pipeline.
+    #[cfg(target_os = "macos")]
+    if bound.max_side > THUMBNAIL.max_side && crate::macos_photo::is_heic_bytes(bytes) {
+        return crate::macos_photo::decode_rgba8(
+            bytes,
+            bound.max_side,
+            bound.max_alloc,
+            cover,
+            texture_side,
+        )
+        .map(macos_decoded_to_color_image)
+        .ok_or_else(|| "could not decode HEIC image".to_owned());
+    }
+
     let (mut decoder, orientation) = open_decoder(std::io::Cursor::new(bytes), bound)?;
     let icc = decoder.icc_profile().ok().flatten();
     let cicp = crate::photo_color::extract_png_cicp(bytes);
@@ -588,6 +621,18 @@ fn decode_oriented_reader<'a, R: std::io::BufRead + std::io::Seek + 'a>(
 /// Reads a picture's EXIF-oriented dimensions within [`PHOTO`] limits without
 /// decoding its pixels.
 pub(crate) fn oriented_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    #[cfg(target_os = "macos")]
+    if crate::macos_photo::is_heic_bytes(bytes) {
+        return crate::macos_photo::decode_rgba8(
+            bytes,
+            PHOTO.max_side,
+            PHOTO.max_alloc,
+            Some([64, 64]),
+            64,
+        )
+        .map(|decoded| (decoded.source_width, decoded.source_height))
+        .ok_or_else(|| "This picture could not be read".to_owned());
+    }
     let (decoder, orientation) = open_decoder(std::io::Cursor::new(bytes), PHOTO)?;
     let (width, height) = decoder.dimensions();
     Ok(if swaps_axes(orientation) {
@@ -603,6 +648,11 @@ pub(crate) fn oriented_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
 pub(crate) fn decode_oriented(
     bytes: &[u8],
 ) -> Result<(image::DynamicImage, image::metadata::Orientation), String> {
+    #[cfg(target_os = "macos")]
+    if crate::macos_photo::is_heic_bytes(bytes) {
+        return crate::macos_photo::decode_heic_to_dynamic_image(bytes, PHOTO.max_side)
+            .map(|image| (image, image::metadata::Orientation::NoTransforms));
+    }
     decode_oriented_reader(std::io::Cursor::new(bytes))
 }
 
@@ -612,7 +662,22 @@ pub(crate) fn decode_oriented(
 pub(crate) fn decode_oriented_file(
     path: &std::path::Path,
 ) -> Result<(image::DynamicImage, image::metadata::Orientation), String> {
-    let file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    let mut file = std::fs::File::open(path).map_err(|err| err.to_string())?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::{Read as _, Seek as _};
+        let mut head = [0u8; 32];
+        let n = file.read(&mut head).map_err(|err| err.to_string())?;
+        file.seek(std::io::SeekFrom::Start(0))
+            .map_err(|err| err.to_string())?;
+        if crate::macos_photo::is_heic_bytes(&head[..n]) {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .map_err(|err| err.to_string())?;
+            return crate::macos_photo::decode_heic_to_dynamic_image(&bytes, PHOTO.max_side)
+                .map(|image| (image, image::metadata::Orientation::NoTransforms));
+        }
+    }
     decode_oriented_reader(std::io::BufReader::new(file))
 }
 
@@ -729,6 +794,10 @@ fn scaled(
 /// (including still WebP) is bounded and colour-managed here; only genuine GIF,
 /// animated WebP, and unrecognised formats (SVG) are deferred.
 fn deferred(bytes: &[u8]) -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::macos_photo::is_heic_bytes(bytes) {
+        return false;
+    }
     match image::guess_format(bytes) {
         Ok(ImageFormat::Gif) => true,
         Ok(ImageFormat::WebP) => crate::animation::webp_moves(bytes),

@@ -352,18 +352,27 @@ fn bounded(image: image::DynamicImage) -> image::DynamicImage {
 /// Earlier copies are removed once the new one is in place.
 pub fn import(source: &Path, state: &Path) -> Result<PathBuf, String> {
     let bytes = std::fs::read(source).map_err(|error| error.to_string())?;
-    let format = image::guess_format(&bytes).map_err(|_| "not an image".to_owned())?;
+    #[cfg(target_os = "macos")]
+    let is_heic = crate::macos_photo::is_heic_bytes(&bytes);
+    #[cfg(not(target_os = "macos"))]
+    let is_heic = false;
+    let format = if is_heic {
+        None
+    } else {
+        Some(image::guess_format(&bytes).map_err(|_| "not an image".to_owned())?)
+    };
     let (decoded, orientation) = crate::bounded_image::decode_oriented(&bytes)?;
-    let (contents, extension) = if decoded.width().max(decoded.height()) > MAX_SIDE
+    let (contents, extension) = if is_heic
+        || decoded.width().max(decoded.height()) > MAX_SIDE
         || orientation != image::metadata::Orientation::NoTransforms
     {
         encode(&bounded(decoded))?
     } else {
         let extension = match format {
-            image::ImageFormat::Jpeg => "jpg",
-            image::ImageFormat::Png => "png",
-            image::ImageFormat::WebP => "webp",
-            image::ImageFormat::Gif => "gif",
+            Some(image::ImageFormat::Jpeg) => "jpg",
+            Some(image::ImageFormat::Png) => "png",
+            Some(image::ImageFormat::WebP) => "webp",
+            Some(image::ImageFormat::Gif) => "gif",
             _ => return Err("unsupported image format".to_owned()),
         };
         (bytes, extension)

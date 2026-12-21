@@ -36,6 +36,12 @@ pub mod ime;
 pub mod lottie;
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "macos")]
+pub mod macos_photo;
+#[cfg(target_os = "macos")]
+pub mod macos_power;
+#[cfg(target_os = "macos")]
+pub mod macos_video;
 pub mod markup;
 pub mod media_pause;
 pub mod mentions;
