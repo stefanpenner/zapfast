@@ -8394,7 +8394,7 @@ impl App {
         }
     }
 
-    fn apply_actions(&mut self, ctx: &egui::Context) {
+    pub(crate) fn apply_actions(&mut self, ctx: &egui::Context) {
         let deferred = std::mem::take(&mut self.deferred_account_actions);
         for (id, action) in deferred {
             let Some(index) = self.accounts.iter().position(|account| account.id == id) else {
@@ -9107,6 +9107,18 @@ impl App {
             Action::ImageActualSize => {
                 if let Some(preview) = &mut self.image_preview {
                     preview.actual_size();
+                }
+            }
+            Action::ToggleImageExif => {
+                if let Some(preview) = &mut self.image_preview
+                    && !preview.shows_video(&self.viewer_media)
+                {
+                    preview.toggle_exif();
+                }
+            }
+            Action::CloseImageExif => {
+                if let Some(preview) = &mut self.image_preview {
+                    preview.set_show_exif(false);
                 }
             }
             Action::CloseImagePreview => {

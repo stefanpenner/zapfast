@@ -65,6 +65,10 @@ pub fn preview_action(key: Key, modifiers: Modifiers) -> Option<crate::model::Ac
         // otherwise they step through the album.
         (false, Key::ArrowLeft) if !modifiers.any() => Some(crate::model::Action::ViewerStep(-1)),
         (false, Key::ArrowRight) if !modifiers.any() => Some(crate::model::Action::ViewerStep(1)),
+        (true, Key::I) if !modifiers.alt && !modifiers.shift => {
+            Some(crate::model::Action::ToggleImageExif)
+        }
+        (false, Key::I) if !modifiers.any() => Some(crate::model::Action::ToggleImageExif),
         _ => None,
     }
 }
@@ -172,6 +176,9 @@ pub struct PreviewState {
     /// this photo yet; `Some(empty)` means prefetching is finished so later
     /// frames do not re-touch unseen neighbors.
     prefetch_pending: Option<Vec<String>>,
+    /// Whether the floating EXIF inspector popover is open over the photo.
+    /// Preserved across album steps so browsing photos live-updates it.
+    show_exif: bool,
 }
 
 impl PreviewState {
@@ -192,6 +199,7 @@ impl PreviewState {
             motion: None,
             held_photo: None,
             prefetch_pending: None,
+            show_exif: false,
         }
     }
 
@@ -409,6 +417,21 @@ impl PreviewState {
         let min_zoom = Self::MIN_ZOOM.min(self.fit_scale);
         self.fit = false;
         self.zoom = zoom.clamp(min_zoom, Self::MAX_ZOOM);
+    }
+
+    /// Whether the floating EXIF inspector popover is open.
+    pub fn show_exif(&self) -> bool {
+        self.show_exif
+    }
+
+    /// Opens or closes the floating EXIF inspector popover.
+    pub fn set_show_exif(&mut self, show: bool) {
+        self.show_exif = show;
+    }
+
+    /// Toggles the floating EXIF inspector popover.
+    pub fn toggle_exif(&mut self) {
+        self.show_exif = !self.show_exif;
     }
 }
 

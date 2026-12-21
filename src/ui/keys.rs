@@ -814,7 +814,16 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
     let mut actions = Vec::new();
     ctx.input_mut(|input| {
         if input.consume_key(Modifiers::NONE, Key::Escape) {
-            actions.push(Action::CloseImagePreview);
+            if !clip
+                && app
+                    .image_preview
+                    .as_ref()
+                    .is_some_and(crate::image_preview::PreviewState::show_exif)
+            {
+                actions.push(Action::CloseImageExif);
+            } else {
+                actions.push(Action::CloseImagePreview);
+            }
         }
         if !clip
             && !on_button
@@ -855,7 +864,7 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
                 event_actions.extend(crate::image_preview::preview_action(*key, *modifiers));
             }
         }
-        // A clip has no zoom, as its header has no zoom controls.
+        // A clip has no zoom or EXIF inspector, as its header omits both.
         if clip {
             event_actions.retain(|action| {
                 !matches!(
@@ -864,6 +873,7 @@ fn preview_keys(app: &mut App, ctx: &egui::Context) {
                         | Action::ZoomImageOut
                         | Action::FitImage
                         | Action::ImageActualSize
+                        | Action::ToggleImageExif
                 )
             });
         }

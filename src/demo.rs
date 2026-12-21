@@ -4396,6 +4396,62 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                     "preview-1".to_owned(),
                 ));
             }
+            // Opens the Option B floating EXIF inspector popover with real
+            // EXIF, GPS, and Display P3 ICC metadata injected into the previewed
+            // JPEG so the full extraction and rendering pipeline runs live.
+            "exif" => {
+                if let Some(mut preview) = app.image_preview.take() {
+                    let tiff =
+                        crate::photo_exif::build_sample_tiff(&crate::photo_exif::SampleExif {
+                            make: "Apple",
+                            model: "iPhone 16 Pro",
+                            lens: "Main Camera · 24 mm f/1.78",
+                            focal_35mm: 24,
+                            focal_mm: (6765, 1000),
+                            f_number: (178, 100),
+                            exposure_time: (1, 1250),
+                            iso: 64,
+                            datetime_original: "2025:12:20 21:11:04",
+                            gps: Some((
+                                'N',
+                                [(28, 1), (34, 1), (2280, 100)],
+                                'W',
+                                [(80, 1), (38, 1), (5640, 100)],
+                            )),
+                        });
+                    let p3_icc = moxcms::ColorProfile::new_display_p3().encode().ok();
+                    let enriched = crate::photo_exif::inject_jpeg_metadata(
+                        stock::LAUNCH.bytes,
+                        Some(&tiff),
+                        p3_icc.as_deref(),
+                    );
+                    let path = app.dirs.media_cache_dir().join("launch-exif.jpg");
+                    let _ = std::fs::create_dir_all(app.dirs.media_cache_dir());
+                    let _ = std::fs::write(&path, &enriched);
+                    let msg_id = preview.message().to_owned();
+                    let chat_id = preview.chat().to_owned();
+                    let card = preview.card();
+                    if let Some(conv) = app.conversations.get_mut(&chat_id)
+                        && let Some(row) = conv.message_mut(&msg_id)
+                        && let Some(media) = row.content.media_at_mut(card)
+                    {
+                        media.path = Some(path.clone());
+                        media.hd = true;
+                        media.size = enriched.len() as u64;
+                    }
+                    if let Some(item) = app
+                        .viewer_media
+                        .iter_mut()
+                        .find(|item| item.id == msg_id && item.card == card)
+                    {
+                        item.path = Some(path.clone());
+                        item.hd = true;
+                    }
+                    preview.show_album_item(Some(path), msg_id, card);
+                    preview.set_show_exif(true);
+                    app.image_preview = Some(preview);
+                }
+            }
             // The viewer over a group's album: the header names each picture's
             // sender before the group's own name, and changes as the album
             // steps between people.

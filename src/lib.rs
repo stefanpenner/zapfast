@@ -53,6 +53,7 @@ pub mod notify;
 pub mod opener;
 pub mod paths;
 pub mod photo_color;
+pub mod photo_exif;
 pub mod privacy;
 pub mod proxy;
 pub mod qr;

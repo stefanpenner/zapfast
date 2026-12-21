@@ -7,12 +7,16 @@ use egui::{
     pos2, vec2,
 };
 
-use std::path::Path;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use crate::app::App;
 use crate::image_preview::PreviewState;
 use crate::model::MediaItem;
 use crate::model::{Action, Dialog};
+use crate::photo_exif::PhotoExif;
 use crate::theme::{self, Icon};
 
 use super::conversation::thumbnail_uri;
@@ -115,6 +119,111 @@ fn swipe_state_id() -> egui::Id {
 
 fn strip_target_id() -> egui::Id {
     egui::Id::unique("viewer-strip-target")
+}
+
+fn exif_cache_id() -> egui::Id {
+    egui::Id::unique("image-preview-exif-cache")
+}
+
+fn exif_popover_rect_id() -> egui::Id {
+    egui::Id::unique("image-preview-exif-rect")
+}
+
+fn exif_copied_until_id() -> egui::Id {
+    egui::Id::unique("image-preview-exif-copied-until")
+}
+
+const EXIF_CACHE_CAP: usize = 64;
+const EXIF_POPOVER_WIDTH: f32 = 326.0;
+const EXIF_COPY_FEEDBACK_SECS: f64 = 1.5;
+
+type ExifCacheKey = (PathBuf, u64, Option<SystemTime>);
+
+#[derive(Clone, Debug)]
+enum ExifSlot {
+    Loading,
+    Ready(Box<PhotoExif>),
+}
+
+#[derive(Default)]
+struct ExifCache {
+    entries: VecDeque<(ExifCacheKey, ExifSlot)>,
+}
+
+impl ExifCache {
+    fn get_or_start(&mut self, key: ExifCacheKey) -> (Option<PhotoExif>, bool) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            let entry = self.entries.remove(pos).expect("index in bounds");
+            let result = match &entry.1 {
+                ExifSlot::Loading => None,
+                ExifSlot::Ready(exif) => Some((**exif).clone()),
+            };
+            self.entries.push_back(entry);
+            return (result, false);
+        }
+        while self.entries.len() >= EXIF_CACHE_CAP {
+            self.entries.pop_front();
+        }
+        self.entries.push_back((key, ExifSlot::Loading));
+        (None, true)
+    }
+
+    fn finish(&mut self, key: &ExifCacheKey, exif: PhotoExif) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            self.entries.remove(pos);
+        } else {
+            while self.entries.len() >= EXIF_CACHE_CAP {
+                self.entries.pop_front();
+            }
+        }
+        self.entries
+            .push_back((key.clone(), ExifSlot::Ready(Box::new(exif))));
+    }
+}
+
+/// Returns cached photo metadata for `path`, kicking off a background thread
+/// read on cache miss and requesting a repaint once ready. Never parses photo
+/// files synchronously on the UI thread.
+fn exif_for_path(ctx: &egui::Context, path: &Path) -> Option<PhotoExif> {
+    let meta = std::fs::metadata(path).ok();
+    let file_len = meta.as_ref().map_or(0, std::fs::Metadata::len);
+    let mtime = meta.and_then(|m| m.modified().ok());
+    let key: ExifCacheKey = (path.to_path_buf(), file_len, mtime);
+
+    let cache: Arc<Mutex<ExifCache>> = ctx.data_mut(|data| {
+        data.get_temp_mut_or_insert_with(exif_cache_id(), || {
+            Arc::new(Mutex::new(ExifCache::default()))
+        })
+        .clone()
+    });
+
+    let (ready, should_spawn) = match cache.lock() {
+        Ok(mut guard) => guard.get_or_start(key.clone()),
+        Err(_) => return None,
+    };
+
+    if should_spawn {
+        let path_owned = path.to_path_buf();
+        let ctx_clone = ctx.clone();
+        let cache_clone = Arc::clone(&cache);
+        let worker_key = key.clone();
+        let spawn = std::thread::Builder::new()
+            .name("zapfast-exif".into())
+            .spawn(move || {
+                let parsed = crate::photo_exif::read_photo_exif(&path_owned);
+                if let Ok(mut guard) = cache_clone.lock() {
+                    guard.finish(&worker_key, parsed);
+                }
+                ctx_clone.request_repaint();
+            });
+        if spawn.is_err()
+            && let Ok(mut guard) = cache.lock()
+        {
+            guard.finish(&key, PhotoExif::default());
+        }
+    }
+
+    ready
 }
 
 fn record_zoom_hud(
@@ -262,6 +371,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             data.remove::<ViewerZoomState>(zoom_state_id());
             data.remove::<ZoomHud>(zoom_hud_id());
             data.remove::<SwipeState>(swipe_state_id());
+            data.remove::<Rect>(exif_popover_rect_id());
+            data.remove::<f64>(exif_copied_until_id());
         });
         return;
     };
@@ -279,6 +390,24 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let clip = preview.shows_video(&album);
     let strip = album.len() > 1;
     let mut actions: Vec<Action> = Vec::new();
+
+    // If Escape reaches the viewer while the EXIF popover is open (for
+    // example when `show` runs without `keys::handle`), close the popover
+    // first instead of letting `egui::Modal` dismiss the whole viewer.
+    if !clip
+        && preview.show_exif()
+        && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        actions.push(Action::CloseImageExif);
+    }
+
+    let sender = viewer_sender(app, item, &chat, &message);
+    let hd = is_hd_photo(app, item, &chat, &message, clip);
+    let prev_popover_rect = if !clip && preview.show_exif() {
+        ctx.data(|data| data.get_temp::<Rect>(exif_popover_rect_id()))
+    } else {
+        None
+    };
 
     let mut backdrop_clicked = false;
     // The viewer fills the window instead of floating a dialog over the chat:
@@ -339,7 +468,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 &mut actions,
             );
 
-            swipe_navigation(ui, stage, &preview, strip, &mut actions);
+            let pointer_in_prev_popover =
+                prev_popover_rect.is_some_and(|rect| ui.rect_contains_pointer(rect));
+            if !pointer_in_prev_popover {
+                swipe_navigation(ui, stage, &preview, strip, &mut actions);
+            }
 
             let mut body = ui.new_child(UiBuilder::new().max_rect(stage));
             body.set_clip_rect(stage);
@@ -355,9 +488,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             .map(Path::to_path_buf);
             // The picture on screen, and the part of the stage a click beside
             // it closes the viewer from.
-            let drawn = if clip {
+            let (drawn, texture_size) = if clip {
                 preview.clear_held_photo();
-                video(
+                let rect = video(
                     app,
                     &mut body,
                     shown.as_deref(),
@@ -367,7 +500,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &message,
                     &mut actions,
                 )
-                .map(|drawn| (drawn, stage))
+                .map(|drawn| (drawn, stage));
+                (rect, None)
             } else {
                 let still_draw = still(
                     app,
@@ -379,6 +513,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &chat,
                     &message,
                     stage,
+                    prev_popover_rect,
                     &mut actions,
                 );
                 if still_draw.ready {
@@ -392,11 +527,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         &mut actions,
                     );
                 }
-                still_draw.drawn
+                (still_draw.drawn, still_draw.texture_size)
             };
-            if let Some((drawn, field)) = drawn {
-                field_click(ui, field, drawn, &mut actions);
-            }
+            let field_clicked =
+                drawn.is_some_and(|(drawn, field)| field_click_hit(ui, field, drawn));
             if !clip {
                 paint_zoom_hud(ui, stage, ui.input(|input| input.time));
             }
@@ -414,7 +548,39 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     &mut actions,
                 );
             }
-            backdrop_clicked = backdrop.clicked();
+            let popover_rect = if !clip && preview.show_exif() {
+                let rect = exif_popover(
+                    app,
+                    ui,
+                    stage,
+                    &preview,
+                    item,
+                    hd,
+                    sender.as_deref(),
+                    texture_size,
+                    &mut actions,
+                );
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(exif_popover_rect_id(), rect));
+                Some(rect)
+            } else {
+                ui.ctx()
+                    .data_mut(|data| data.remove::<Rect>(exif_popover_rect_id()));
+                None
+            };
+            let clicked_in_popover = popover_rect.is_some_and(|rect| {
+                ui.input(|input| {
+                    input
+                        .pointer
+                        .interact_pos()
+                        .or(input.pointer.hover_pos())
+                        .is_some_and(|pos| rect.contains(pos))
+                })
+            });
+            if field_clicked && !clicked_in_popover {
+                actions.push(Action::CloseImagePreview);
+            }
+            backdrop_clicked = backdrop.clicked() && !clicked_in_popover;
         });
     if response.should_close() || backdrop_clicked {
         actions.push(Action::CloseImagePreview);
@@ -440,13 +606,14 @@ fn panes(window: Rect, strip: bool) -> (Rect, Rect, Rect) {
     (header, stage, strip_rect)
 }
 
-/// Closes the viewer on a click on the field the picture leaves uncovered:
+/// Reports whether the user clicked on the field the picture leaves uncovered:
 /// the pan area under it holds the whole stage, so the strip beside a picture
 /// would otherwise swallow the click. The controls laid over the picture are
 /// added after this, so they keep their own clicks. `field` is the stage less
 /// the scroll bars a zoomed picture shows, which keep theirs (#1268); the
 /// panels only take clicks, so a drag on them still pans the picture.
-fn field_click(ui: &mut egui::Ui, field: Rect, drawn: Rect, actions: &mut Vec<Action>) {
+fn field_click_hit(ui: &mut egui::Ui, field: Rect, drawn: Rect) -> bool {
+    let mut hit = false;
     for (index, panel) in field_panels(field, drawn).into_iter().enumerate() {
         if ui
             .interact(
@@ -457,9 +624,51 @@ fn field_click(ui: &mut egui::Ui, field: Rect, drawn: Rect, actions: &mut Vec<Ac
             )
             .clicked()
         {
-            actions.push(Action::CloseImagePreview);
+            hit = true;
         }
     }
+    hit
+}
+
+fn viewer_sender(app: &App, item: Option<&MediaItem>, chat: &str, message: &str) -> Option<String> {
+    item.map(|item| {
+        if app.me.as_deref() == Some(item.sender.as_str()) {
+            crate::i18n::gettext(app.locale, "You").into_owned()
+        } else {
+            app.display_name_or(&item.sender, item.sender_name.as_deref())
+        }
+    })
+    .or_else(|| {
+        app.conversations
+            .get(chat)
+            .and_then(|conversation| conversation.message(message))
+            .map(|row| {
+                if app.me.as_deref() == Some(row.sender.as_str()) {
+                    crate::i18n::gettext(app.locale, "You").into_owned()
+                } else {
+                    app.display_name_or(&row.sender, row.sender_name.as_deref())
+                }
+            })
+    })
+}
+
+fn is_hd_photo(app: &App, item: Option<&MediaItem>, chat: &str, message: &str, clip: bool) -> bool {
+    !clip
+        && item.map_or_else(
+            || {
+                app.conversations
+                    .get(chat)
+                    .and_then(|conversation| conversation.message(message))
+                    .is_some_and(|row| {
+                        matches!(row.content, crate::model::Content::Image { .. })
+                            && row
+                                .content
+                                .media()
+                                .is_some_and(|media| media.hd && media.path.is_some())
+                    })
+            },
+            |item| item.hd,
+        )
 }
 
 /// The stage less the strips along its right and bottom edges where the
@@ -524,36 +733,13 @@ fn header(
                     str::to_owned,
                 )
         });
-    // Prefer the sender carried by the album item, which is available even
-    // when the message is no longer loaded in memory; fall back to the live
-    // conversation row, then to nothing. Our own id resolves to the localized
-    // "You" label instead of relying on display_name_or's hardcoded one.
-    let sender = item
-        .map(|item| {
-            if app.me.as_deref() == Some(item.sender.as_str()) {
-                crate::i18n::gettext(app.locale, "You").into_owned()
-            } else {
-                app.display_name_or(&item.sender, item.sender_name.as_deref())
-            }
-        })
-        .or_else(|| {
-            app.conversations
-                .get(chat)
-                .and_then(|conversation| conversation.message(preview.message()))
-                .map(|row| {
-                    if app.me.as_deref() == Some(row.sender.as_str()) {
-                        crate::i18n::gettext(app.locale, "You").into_owned()
-                    } else {
-                        app.display_name_or(&row.sender, row.sender_name.as_deref())
-                    }
-                })
-        });
+    let message = preview.message().to_owned();
+    let sender = viewer_sender(app, item, chat, &message);
     let title = viewer_title(
         title,
         sender.as_deref(),
         app.chat(chat).is_some_and(|known| known.is_group()),
     );
-    let message = preview.message().to_owned();
     // The file already on the computer, when the item has one: the header
     // offers Save as for it, as the message menu does, instead of fetching it
     // again and leaving the viewer.
@@ -571,22 +757,7 @@ fn header(
             } => Some(motion.clone()),
             _ => None,
         });
-    let hd = !clip
-        && item.map_or_else(
-            || {
-                app.conversations
-                    .get(chat)
-                    .and_then(|conversation| conversation.message(&message))
-                    .is_some_and(|row| {
-                        matches!(row.content, crate::model::Content::Image { .. })
-                            && row
-                                .content
-                                .media()
-                                .is_some_and(|media| media.hd && media.path.is_some())
-                    })
-            },
-            |item| item.hd,
-        );
+    let hd = is_hd_photo(app, item, chat, &message, clip);
     ui.horizontal(|ui| {
         // The actions are laid out from the right edge first, and the title
         // takes what is left of the row, truncated: a long chat name used to
@@ -811,6 +982,15 @@ fn header(
                 }
                 ui.add_space(8.0);
             }
+            if !clip {
+                if !has_message {
+                    ui.add_space(8.0);
+                }
+                if info_toggle_button(ui, &palette, app.locale, preview.show_exif()).clicked() {
+                    actions.push(Action::ToggleImageExif);
+                }
+                ui.add_space(8.0);
+            }
             // Last, so it takes what the actions left, scrolling if it needs
             // more rather than drawn under them.
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -932,6 +1112,613 @@ fn motion_button(
 /// crowds out active textures.
 const PREFETCH_BUDGET: usize = crate::image_cache::BUDGET / 2;
 
+/// Info (`i`) toggle button in the viewer header for still photos.
+/// Highlights with a subtle accent pill while the floating EXIF popover is open.
+fn info_toggle_button(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    locale: crate::i18n::Locale,
+    active: bool,
+) -> egui::Response {
+    let tooltip = format!("{} (I)", crate::i18n::gettext(locale, "Photo info"));
+    if !active {
+        return theme::icon_button(
+            ui,
+            Icon::Info,
+            18.0,
+            palette.secondary,
+            palette.text,
+            &tooltip,
+        );
+    }
+    let size = Vec2::splat(18.0 + theme::ICON_BUTTON_PAD);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let fill = if response.hovered() {
+        palette.accent.gamma_multiply(0.24)
+    } else {
+        palette.accent.gamma_multiply(0.16)
+    };
+    let stroke = Stroke::new(1.0, palette.accent.gamma_multiply(0.55));
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    theme::paint_icon(ui, Icon::Info, rect, 18.0, palette.accent);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), true, &tooltip)
+    });
+    theme::reveal_focus(&response);
+    theme::focus_outline(ui, response.id, rect, 8.0);
+    #[cfg(any(test, feature = "demo"))]
+    crate::ui::focus::name_button(ui.ctx(), &tooltip, response.id);
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+/// Option B floating EXIF inspector popover anchored at the top-right of the
+/// viewer stage. Returns the painted card rectangle for click-through guards.
+#[allow(clippy::too_many_arguments)]
+fn exif_popover(
+    app: &App,
+    ui: &mut egui::Ui,
+    stage: Rect,
+    preview: &PreviewState,
+    item: Option<&MediaItem>,
+    hd: bool,
+    sender: Option<&str>,
+    texture_size: Option<[u32; 2]>,
+    actions: &mut Vec<Action>,
+) -> Rect {
+    let palette = app.palette;
+    let max_width = (stage.width() - 24.0).max(200.0);
+    let width = EXIF_POPOVER_WIDTH.min(max_width);
+    let inset_x = 20.0_f32.min(((stage.width() - width) * 0.5).max(8.0));
+    let inset_y = 12.0;
+    let origin = pos2(stage.right() - inset_x - width, stage.top() + inset_y);
+    let max_height = (stage.height() - inset_y * 2.0).max(120.0);
+    let bounds = Rect::from_min_size(origin, vec2(width, max_height));
+
+    let path = preview.path();
+    let file_name = path
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .map(str::to_owned);
+    let loaded = path.and_then(|path| exif_for_path(ui.ctx(), path));
+    let loading = path.is_some() && loaded.is_none();
+    let exif = loaded.unwrap_or_default();
+
+    let card_fill = if palette.dark {
+        Color32::from_rgb(20, 28, 34)
+    } else {
+        Color32::WHITE
+    };
+    let card_stroke = if palette.dark {
+        Stroke::new(1.0, Color32::from_white_alpha(26))
+    } else {
+        Stroke::new(1.0, Color32::from_black_alpha(24))
+    };
+    let card_shadow = egui::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: if palette.dark {
+            Color32::from_black_alpha(130)
+        } else {
+            Color32::from_black_alpha(38)
+        },
+    };
+    let strip_fill = if palette.dark {
+        Color32::from_rgb(13, 19, 24)
+    } else {
+        Color32::from_rgb(243, 245, 247)
+    };
+    let strip_stroke = if palette.dark {
+        Stroke::new(1.0, Color32::from_white_alpha(20))
+    } else {
+        Stroke::new(1.0, Color32::from_black_alpha(16))
+    };
+    let hairline = if palette.dark {
+        Stroke::new(1.0, Color32::from_white_alpha(18))
+    } else {
+        Stroke::new(1.0, Color32::from_black_alpha(16))
+    };
+
+    let mut pop_ui = ui.new_child(
+        UiBuilder::new()
+            .id_salt("image-preview-exif-popover")
+            .max_rect(bounds)
+            .layout(Layout::top_down(Align::LEFT)),
+    );
+    pop_ui.set_clip_rect(stage);
+
+    let frame = Frame::new()
+        .fill(card_fill)
+        .stroke(card_stroke)
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(Margin::symmetric(16, 14))
+        .shadow(card_shadow);
+
+    let frame_resp = frame.show(&mut pop_ui, |ui| {
+        let content_w = (width - 32.0).max(160.0);
+        ui.set_width(content_w);
+        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+
+        // --- Header: camera/filename + subtitle on left, HD & color badges on right ---
+        let title_text = exif
+            .camera
+            .clone()
+            .or_else(|| file_name.clone())
+            .unwrap_or_else(|| crate::i18n::gettext(app.locale, "Photo").into_owned());
+        let subtitle_text = if loading {
+            crate::i18n::gettext(app.locale, "Reading photo info…").into_owned()
+        } else if let Some(lens) = &exif.lens {
+            lens.clone()
+        } else if exif.camera.is_some() || exif.has_exposure() || exif.captured.is_some() {
+            if hd {
+                crate::i18n::gettext(app.locale, "HD photo").into_owned()
+            } else {
+                crate::i18n::gettext(app.locale, "WhatsApp photo").into_owned()
+            }
+        } else if hd {
+            crate::i18n::gettext(app.locale, "HD photo · EXIF stripped").into_owned()
+        } else {
+            crate::i18n::gettext(app.locale, "Standard photo · EXIF stripped").into_owned()
+        };
+
+        let badge_gap = 5.0;
+        let color_badge = exif.color_badge.as_deref();
+        let mut badges_w = 0.0_f32;
+        if hd {
+            badges_w += exif_badge_width(ui, "HD");
+        }
+        if let Some(badge) = color_badge {
+            if badges_w > 0.0 {
+                badges_w += badge_gap;
+            }
+            badges_w += exif_badge_width(ui, badge);
+        }
+        let title_w = if badges_w > 0.0 {
+            (content_w - badges_w - 8.0).max(80.0)
+        } else {
+            content_w
+        };
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            // Left: title truncated cleanly on one line.
+            let title_line = crate::ui::widgets::line(
+                ui,
+                &title_text,
+                theme::semibold(14.5),
+                palette.text,
+                title_w,
+                1,
+            );
+            let (title_rect, _) = ui
+                .allocate_exact_size(vec2(title_w, title_line.size().y.max(20.0)), Sense::hover());
+            title_line.paint(
+                ui,
+                pos2(
+                    title_rect.min.x,
+                    title_rect.center().y - title_line.size().y * 0.5,
+                ),
+                palette.text,
+            );
+
+            // Right: HD + wide-gamut/HDR badges.
+            if badges_w > 0.0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = badge_gap;
+                    if let Some(badge) = color_badge {
+                        let (fill, border, text) = if palette.dark {
+                            (
+                                Color32::from_rgba_unmultiplied(64, 156, 255, 36),
+                                Color32::from_rgba_unmultiplied(96, 178, 255, 95),
+                                Color32::from_rgb(122, 192, 255),
+                            )
+                        } else {
+                            (
+                                Color32::from_rgba_unmultiplied(0, 112, 224, 24),
+                                Color32::from_rgba_unmultiplied(0, 112, 224, 72),
+                                Color32::from_rgb(0, 96, 196),
+                            )
+                        };
+                        exif_badge(ui, badge, fill, border, text);
+                    }
+                    if hd {
+                        let (fill, border, text) = if palette.dark {
+                            (
+                                palette.accent.gamma_multiply(0.18),
+                                palette.accent.gamma_multiply(0.55),
+                                palette.accent_hover,
+                            )
+                        } else {
+                            (
+                                palette.accent.gamma_multiply(0.14),
+                                palette.accent.gamma_multiply(0.45),
+                                palette.accent,
+                            )
+                        };
+                        exif_badge(ui, "HD", fill, border, text);
+                    }
+                });
+            }
+        });
+
+        ui.add_space(2.0);
+        let sub_line = crate::ui::widgets::line(
+            ui,
+            &subtitle_text,
+            theme::regular(12.0),
+            palette.secondary,
+            content_w,
+            1,
+        );
+        let (_, sub_rect) = ui.allocate_space(vec2(content_w, sub_line.size().y));
+        sub_line.paint(ui, sub_rect.min, palette.secondary);
+
+        // --- Optical exposure strip (only when exposure tags exist) ---
+        let exposure_parts = exif.exposure_parts();
+        if !exposure_parts.is_empty() {
+            ui.add_space(12.0);
+            let (strip_rect, _) = ui.allocate_exact_size(vec2(content_w, 32.0), Sense::hover());
+            ui.painter()
+                .rect_filled(strip_rect, CornerRadius::same(9), strip_fill);
+            ui.painter().rect_stroke(
+                strip_rect,
+                CornerRadius::same(9),
+                strip_stroke,
+                egui::StrokeKind::Inside,
+            );
+            let mut job = egui::text::LayoutJob::default();
+            let val_fmt = egui::TextFormat::simple(
+                theme::tabular(fastframe_fonts::Weight::Medium, 12.5),
+                palette.text,
+            );
+            let sep_fmt = egui::TextFormat::simple(theme::regular(12.5), palette.dim);
+            for (idx, part) in exposure_parts.iter().enumerate() {
+                if idx > 0 {
+                    job.append("  ·  ", 0.0, sep_fmt.clone());
+                }
+                job.append(part, 0.0, val_fmt.clone());
+            }
+            let galley = ui.painter().layout_job(job);
+            let text_pos = pos2(
+                (strip_rect.center().x - galley.size().x * 0.5).max(strip_rect.min.x + 8.0),
+                strip_rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, palette.text);
+        }
+
+        // --- 2×2 Metadata Grid ---
+        ui.add_space(12.0);
+        let col_gap = 12.0;
+        let left_w = ((content_w - col_gap) * 0.56).floor();
+        let right_w = (content_w - col_gap - left_w).max(60.0);
+
+        let res_val = exif
+            .resolution_text(texture_size)
+            .unwrap_or_else(|| "—".to_owned());
+        let size_val = exif.file_size_text().unwrap_or_else(|| "—".to_owned());
+        let (date_label, date_val) = if let Some(captured) = &exif.captured {
+            ("CAPTURED", captured.clone())
+        } else if let Some(ts) = item.map(|i| i.timestamp).filter(|&t| t > 0) {
+            ("SENT", crate::util::moment_stamp(app.locale, ts))
+        } else {
+            ("CAPTURED", "—".to_owned())
+        };
+        let cs_val = exif
+            .color_space
+            .clone()
+            .unwrap_or_else(|| "sRGB".to_owned());
+
+        exif_grid_row(
+            ui,
+            &palette,
+            left_w,
+            right_w,
+            col_gap,
+            ("RESOLUTION", &res_val, true),
+            ("FILE SIZE", &size_val, true),
+        );
+        ui.add_space(10.0);
+        exif_grid_row(
+            ui,
+            &palette,
+            left_w,
+            right_w,
+            col_gap,
+            (date_label, &date_val, false),
+            ("COLOR SPACE", &cs_val, false),
+        );
+
+        // --- Hairline + Footer row ---
+        ui.add_space(12.0);
+        let (line_rect, _) = ui.allocate_exact_size(vec2(content_w, 1.0), Sense::hover());
+        ui.painter()
+            .hline(line_rect.x_range(), line_rect.center().y, hairline);
+        ui.add_space(10.0);
+
+        let now = ui.input(|input| input.time);
+        let copied_until = ui
+            .ctx()
+            .data(|data| data.get_temp::<f64>(exif_copied_until_id()))
+            .unwrap_or(0.0);
+        let copied = now < copied_until;
+        if copied {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(120));
+        }
+
+        let copy_label = if copied {
+            crate::i18n::gettext(app.locale, "Copied")
+        } else {
+            crate::i18n::gettext(app.locale, "Copy")
+        };
+        let copy_galley = ui.painter().layout_no_wrap(
+            copy_label.clone().into_owned(),
+            theme::medium(12.0),
+            if copied { palette.accent } else { palette.text },
+        );
+        let copy_btn_w = (copy_galley.size().x + 22.0).max(54.0);
+        let left_footer_w = (content_w - copy_btn_w - 8.0).max(80.0);
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            // Left: GPS + Open in Maps ↗, or Sent by <sender>, or filename.
+            let (left_rect, _) = ui.allocate_exact_size(vec2(left_footer_w, 26.0), Sense::hover());
+            if let Some((lat, lon)) = exif.gps {
+                let coords = PhotoExif::format_gps(lat, lon);
+                let maps_label = format!("{} ↗", crate::i18n::gettext(app.locale, "Open in Maps"));
+                let maps_galley = ui.painter().layout_no_wrap(
+                    maps_label.clone(),
+                    theme::medium(11.5),
+                    palette.accent,
+                );
+                let sep_galley = ui.painter().layout_no_wrap(
+                    " · ".to_owned(),
+                    theme::regular(11.5),
+                    palette.dim,
+                );
+                let coords_max_w =
+                    (left_rect.width() - maps_galley.size().x - sep_galley.size().x).max(0.0);
+                let mut cursor_x = left_rect.min.x;
+                if coords_max_w >= 48.0 {
+                    let coords_line = crate::ui::widgets::line(
+                        ui,
+                        &coords,
+                        theme::tabular(fastframe_fonts::Weight::Regular, 11.5),
+                        palette.secondary,
+                        coords_max_w,
+                        1,
+                    );
+                    let cy = left_rect.center().y - coords_line.size().y * 0.5;
+                    coords_line.paint(ui, pos2(cursor_x, cy), palette.secondary);
+                    cursor_x += coords_line.size().x;
+                    let sy = left_rect.center().y - sep_galley.size().y * 0.5;
+                    ui.painter()
+                        .galley(pos2(cursor_x, sy), sep_galley, palette.dim);
+                    cursor_x += ui
+                        .painter()
+                        .layout_no_wrap(" · ".to_owned(), theme::regular(11.5), palette.dim)
+                        .size()
+                        .x;
+                }
+                let link_rect = Rect::from_min_size(
+                    pos2(cursor_x, left_rect.min.y),
+                    vec2(
+                        maps_galley
+                            .size()
+                            .x
+                            .min(left_rect.max.x - cursor_x)
+                            .max(0.0),
+                        left_rect.height(),
+                    ),
+                );
+                let link_resp = ui
+                    .interact(
+                        link_rect,
+                        egui::Id::unique("image-preview-exif-maps"),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                let link_color = if link_resp.hovered() {
+                    palette.accent_hover
+                } else {
+                    palette.accent
+                };
+                let painted_galley = ui.painter().layout_no_wrap(
+                    maps_label.clone(),
+                    theme::medium(11.5),
+                    link_color,
+                );
+                ui.painter().galley(
+                    pos2(
+                        link_rect.min.x,
+                        link_rect.center().y - painted_galley.size().y * 0.5,
+                    ),
+                    painted_galley,
+                    link_color,
+                );
+                link_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Link, ui.is_enabled(), &maps_label)
+                });
+                theme::reveal_focus(&link_resp);
+                if link_resp.clicked() {
+                    actions.push(Action::OpenUrl(PhotoExif::map_url(lat, lon)));
+                }
+            } else {
+                let fallback_text = sender
+                    .filter(|s| !s.is_empty())
+                    .map(|who| {
+                        crate::i18n::gettext(app.locale, "Sent by {name}").replace("{name}", who)
+                    })
+                    .or_else(|| file_name.clone())
+                    .unwrap_or_default();
+                if !fallback_text.is_empty() {
+                    let line = crate::ui::widgets::line(
+                        ui,
+                        &fallback_text,
+                        theme::regular(11.5),
+                        palette.secondary,
+                        left_rect.width(),
+                        1,
+                    );
+                    line.paint(
+                        ui,
+                        pos2(left_rect.min.x, left_rect.center().y - line.size().y * 0.5),
+                        palette.secondary,
+                    );
+                }
+            }
+
+            // Right: Copy button.
+            ui.add_space(8.0);
+            let (btn_rect, btn_resp) =
+                ui.allocate_exact_size(vec2(copy_btn_w, 26.0), Sense::click());
+            let btn_fill = if copied {
+                palette.accent.gamma_multiply(0.16)
+            } else if btn_resp.hovered() {
+                if palette.dark {
+                    Color32::from_rgb(41, 54, 64)
+                } else {
+                    Color32::from_rgb(230, 235, 240)
+                }
+            } else if palette.dark {
+                Color32::from_rgb(31, 42, 50)
+            } else {
+                Color32::from_rgb(240, 243, 246)
+            };
+            let btn_stroke = if copied {
+                Stroke::new(1.0, palette.accent.gamma_multiply(0.5))
+            } else if palette.dark {
+                Stroke::new(1.0, Color32::from_white_alpha(24))
+            } else {
+                Stroke::new(1.0, Color32::from_black_alpha(22))
+            };
+            ui.painter()
+                .rect_filled(btn_rect, CornerRadius::same(7), btn_fill);
+            ui.painter().rect_stroke(
+                btn_rect,
+                CornerRadius::same(7),
+                btn_stroke,
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().galley(
+                pos2(
+                    btn_rect.center().x - copy_galley.size().x * 0.5,
+                    btn_rect.center().y - copy_galley.size().y * 0.5,
+                ),
+                copy_galley,
+                if copied { palette.accent } else { palette.text },
+            );
+            btn_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), copy_label.as_ref())
+            });
+            theme::reveal_focus(&btn_resp);
+            theme::focus_outline(ui, btn_resp.id, btn_rect, 7.0);
+            if btn_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                let mut for_copy = exif.clone();
+                if (for_copy.width.is_none() || for_copy.height.is_none())
+                    && let Some([w, h]) = texture_size
+                {
+                    for_copy.width = Some(w);
+                    for_copy.height = Some(h);
+                }
+                let summary = for_copy.summary_text(file_name.as_deref(), hd, sender);
+                ui.ctx().copy_text(summary);
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(exif_copied_until_id(), now + EXIF_COPY_FEEDBACK_SECS);
+                });
+                ui.ctx().request_repaint();
+            }
+        });
+    });
+
+    frame_resp.response.rect
+}
+
+fn exif_badge_width(ui: &egui::Ui, label: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(label.to_owned(), theme::semibold(10.5), Color32::WHITE)
+        .size()
+        .x
+        + 12.0
+}
+
+fn exif_badge(ui: &mut egui::Ui, label: &str, fill: Color32, border: Color32, text_color: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), theme::semibold(10.5), text_color);
+    let size = vec2(galley.size().x + 12.0, 20.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), label));
+    ui.painter().rect_filled(rect, CornerRadius::same(5), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        text_color,
+    );
+}
+
+fn exif_grid_row(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    left_w: f32,
+    right_w: f32,
+    gap: f32,
+    left: (&str, &str, bool),
+    right: (&str, &str, bool),
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        exif_grid_cell(ui, palette, left_w, left.0, left.1, left.2);
+        ui.add_space(gap);
+        exif_grid_cell(ui, palette, right_w, right.0, right.1, right.2);
+    });
+}
+
+fn exif_grid_cell(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    width: f32,
+    label: &str,
+    value: &str,
+    tabular: bool,
+) {
+    ui.allocate_ui_with_layout(vec2(width, 32.0), Layout::top_down(Align::LEFT), |ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        let lbl = crate::ui::widgets::line(ui, label, theme::semibold(9.5), palette.dim, width, 1);
+        let (_, lbl_rect) = ui.allocate_space(vec2(width, lbl.size().y));
+        lbl.paint(ui, lbl_rect.min, palette.dim);
+
+        let font = if tabular {
+            theme::tabular(fastframe_fonts::Weight::Medium, 12.5)
+        } else {
+            theme::medium(12.5)
+        };
+        let val = crate::ui::widgets::line(ui, value, font, palette.text, width, 1);
+        let (_, val_rect) = ui.allocate_space(vec2(width, val.size().y));
+        val.paint(ui, val_rect.min, palette.text);
+    });
+}
+
 /// Result of drawing a still photo on the viewer stage.
 struct StillDraw {
     /// The visible photo (or placeholder) rectangle and the surrounding field
@@ -939,6 +1726,8 @@ struct StillDraw {
     drawn: Option<(Rect, Rect)>,
     /// Whether the full-resolution photo itself finished uploading.
     ready: bool,
+    /// Fallback pixel dimensions from the loaded texture or declared metadata.
+    texture_size: Option<[u32; 2]>,
 }
 
 /// Fallback decoded RGBA byte estimate when declared dimensions are absent
@@ -1246,6 +2035,7 @@ fn still(
     chat: &str,
     message: &str,
     stage: Rect,
+    blocked_rect: Option<Rect>,
     actions: &mut Vec<Action>,
 ) -> StillDraw {
     let palette = app.palette;
@@ -1272,6 +2062,7 @@ fn still(
         return StillDraw {
             drawn: None,
             ready: false,
+            texture_size: None,
         };
     };
     // Registered with the image cache like every other draw site, so a sweep
@@ -1324,8 +2115,9 @@ fn still(
             // Read before the scroll area, which would otherwise take the
             // wheel. Resize and anchor the scroll offset on the SAME frame so
             // pinch and wheel zoom stay locked under the pointer with zero lag.
-            let (size, forced_offset, animating) = if let Some((factor, pointer)) =
-                zoom_input(ui, stage, trackpad)
+            let pointer_blocked = blocked_rect.is_some_and(|rect| ui.rect_contains_pointer(rect));
+            let (size, forced_offset, animating) = if !pointer_blocked
+                && let Some((factor, pointer)) = zoom_input(ui, stage, trackpad)
             {
                 if zstate.anim.take().is_some() {
                     preview.set_zoom(zstate.drawn_scale);
@@ -1490,7 +2282,9 @@ fn still(
             // zooming in: crisp 1:1 physical pixels for high-resolution HD
             // photos, 100% for medium photos, or 2x when the photo already
             // fills the stage near 100%, gliding the clicked point to center.
-            if let Some(pos) = double_clicked {
+            if let Some(pos) =
+                double_clicked.filter(|pos| blocked_rect.is_none_or(|rect| !rect.contains(*pos)))
+            {
                 let from_scale = zstate.drawn_scale;
                 let from_offset = output.state.clamped_offset();
                 if preview.is_fit() {
@@ -1532,9 +2326,12 @@ fn still(
                 output.content_size.y > output.inner_rect.height(),
             ];
             let field = without_scroll_bars(stage, overflows, &ui.spacing().scroll);
+            let texture_size = (base_size.x > 0.0 && base_size.y > 0.0)
+                .then_some([base_size.x.round() as u32, base_size.y.round() as u32]);
             StillDraw {
                 drawn: Some((picture.intersect(output.inner_rect), field)),
                 ready: true,
+                texture_size,
             }
         }
         Ok(egui::load::TexturePoll::Pending { .. }) => {
@@ -1556,6 +2353,7 @@ fn still(
             StillDraw {
                 drawn,
                 ready: false,
+                texture_size: declared.map(|d| [d.x.round() as u32, d.y.round() as u32]),
             }
         }
         Err(_) => {
@@ -1580,6 +2378,7 @@ fn still(
             StillDraw {
                 drawn: None,
                 ready: false,
+                texture_size: None,
             }
         }
     }
@@ -3048,6 +3847,7 @@ mod tests {
                         "chat",
                         "m1",
                         stage,
+                        None,
                         &mut actions,
                     );
                     ready = result.ready;
@@ -4169,5 +4969,282 @@ mod tests {
             Vec2::ZERO,
             "pinch must suppress trackpad scroll drift"
         );
+    }
+
+    fn collect_text_shapes(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        let mut texts = Vec::new();
+        fn visit(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                egui::Shape::Vec(children) => {
+                    for child in children {
+                        visit(child, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for clipped in shapes {
+            visit(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn write_rich_exif_jpeg(dir: &Path, name: &str) -> PathBuf {
+        let mut base = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(320, 200, image::Rgb([30, 80, 140]))
+            .write_to(&mut base, image::ImageFormat::Jpeg)
+            .expect("encodes jpeg");
+        let tiff = crate::photo_exif::build_sample_tiff(&crate::photo_exif::SampleExif {
+            make: "Apple",
+            model: "iPhone 16 Pro",
+            lens: "Main Camera · 24 mm f/1.78",
+            focal_35mm: 24,
+            focal_mm: (6765, 1000),
+            f_number: (178, 100),
+            exposure_time: (1, 1250),
+            iso: 64,
+            datetime_original: "2025:12:20 21:11:04",
+            gps: Some((
+                'N',
+                [(28, 1), (34, 1), (2280, 100)],
+                'W',
+                [(80, 1), (38, 1), (5640, 100)],
+            )),
+        });
+        let p3_icc = moxcms::ColorProfile::new_display_p3().encode().ok();
+        let bytes = crate::photo_exif::inject_jpeg_metadata(
+            &base.into_inner(),
+            Some(&tiff),
+            p3_icc.as_deref(),
+        );
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).expect("writes exif jpeg");
+        path
+    }
+
+    #[test]
+    fn exif_popover_toggles_with_i_and_cmd_i_and_escape_closes_popover_first() {
+        use egui::{Key, Modifiers};
+        assert_eq!(
+            crate::image_preview::preview_action(Key::I, Modifiers::NONE),
+            Some(Action::ToggleImageExif)
+        );
+        assert_eq!(
+            crate::image_preview::preview_action(Key::I, Modifiers::COMMAND),
+            Some(Action::ToggleImageExif)
+        );
+        assert_eq!(
+            crate::image_preview::preview_action(Key::I, Modifiers::CTRL),
+            Some(Action::ToggleImageExif)
+        );
+        assert_eq!(
+            crate::image_preview::preview_action(Key::I, Modifiers::SHIFT),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let photo = write_rich_exif_jpeg(dir.path(), "launch.jpg");
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(dir.path()),
+            crate::settings::Settings::default(),
+        );
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+
+        let mut preview = PreviewState::new(Some(photo.clone()), "chat".into(), "m1".into());
+        assert!(!preview.show_exif());
+        app.image_preview = Some(preview.clone());
+
+        // Plain `I` opens the EXIF popover via `keys::handle` + `app.apply`.
+        let key_press = |key: Key, modifiers: Modifiers| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(960.0, 640.0))),
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }],
+            ..Default::default()
+        };
+
+        let mut out = ctx.run_ui(key_press(Key::I, Modifiers::NONE), |ui| {
+            crate::ui::keys::handle(&mut app, ui.ctx());
+            show(&mut app, ui.ctx());
+        });
+        out.textures_delta.clear();
+        app.apply_actions(&ctx);
+        assert!(
+            app.image_preview
+                .as_ref()
+                .is_some_and(PreviewState::show_exif),
+            "plain I should open the EXIF popover"
+        );
+
+        // Stepping to another album photo preserves `show_exif`.
+        app.image_preview
+            .as_mut()
+            .unwrap()
+            .show_album_item(Some(photo.clone()), "m2".into(), None);
+        assert!(
+            app.image_preview
+                .as_ref()
+                .is_some_and(PreviewState::show_exif),
+            "show_exif must survive show_album_item so browsing photos live-updates"
+        );
+
+        // First Escape closes ONLY the EXIF popover, keeping the viewer open.
+        let mut out = ctx.run_ui(key_press(Key::Escape, Modifiers::NONE), |ui| {
+            crate::ui::keys::handle(&mut app, ui.ctx());
+            show(&mut app, ui.ctx());
+        });
+        out.textures_delta.clear();
+        app.apply_actions(&ctx);
+        assert!(
+            app.image_preview.is_some(),
+            "first Escape must keep the viewer open"
+        );
+        assert!(
+            !app.image_preview.as_ref().unwrap().show_exif(),
+            "first Escape must close the EXIF popover"
+        );
+
+        // Second Escape closes the viewer itself.
+        let mut out = ctx.run_ui(key_press(Key::Escape, Modifiers::NONE), |ui| {
+            crate::ui::keys::handle(&mut app, ui.ctx());
+            show(&mut app, ui.ctx());
+        });
+        out.textures_delta.clear();
+        app.apply_actions(&ctx);
+        assert!(
+            app.image_preview.is_none(),
+            "second Escape must close the viewer"
+        );
+
+        // Cmd+I also opens the EXIF popover.
+        preview.set_show_exif(false);
+        app.image_preview = Some(preview);
+        let mut out = ctx.run_ui(key_press(Key::I, Modifiers::COMMAND), |ui| {
+            crate::ui::keys::handle(&mut app, ui.ctx());
+            show(&mut app, ui.ctx());
+        });
+        out.textures_delta.clear();
+        app.apply_actions(&ctx);
+        assert!(
+            app.image_preview
+                .as_ref()
+                .is_some_and(PreviewState::show_exif),
+            "Cmd+I should open the EXIF popover"
+        );
+    }
+
+    #[test]
+    fn clicking_inside_exif_popover_does_not_close_viewer_and_renders_dark_and_light() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = write_rich_exif_jpeg(dir.path(), "launch.jpg");
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(dir.path()),
+            crate::settings::Settings::default(),
+        );
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+
+        let mut preview = PreviewState::new(Some(photo.clone()), "chat".into(), "m1".into());
+        preview.set_show_exif(true);
+        app.image_preview = Some(preview);
+        app.viewer_media = vec![MediaItem {
+            id: "m1".into(),
+            card: None,
+            timestamp: 1_766_265_064,
+            video: false,
+            hd: true,
+            path: Some(photo),
+            thumbnail: None,
+            sender: "ada@s.whatsapp.net".into(),
+            sender_name: Some("Ada Lovelace".into()),
+        }];
+
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1000.0, 660.0));
+        // Wait for background EXIF extraction thread to populate cache.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let (texts, popover_rect) = loop {
+            app.actions.clear();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| show(&mut app, ui.ctx()),
+            );
+            let texts = collect_text_shapes(&out.shapes);
+            out.textures_delta.clear();
+            let popover_rect = ctx.data(|data| data.get_temp::<Rect>(exif_popover_rect_id()));
+            if texts.iter().any(|t| t.contains("Apple iPhone 16 Pro")) {
+                break (texts, popover_rect);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for async EXIF extraction; saw {texts:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+
+        let card = popover_rect.expect("popover rect recorded");
+        assert!(texts.iter().any(|t| t.contains("Apple iPhone 16 Pro")));
+        assert!(texts.iter().any(|t| t.contains("24 mm")));
+        assert!(texts.iter().any(|t| t.contains("Display P3")));
+        assert!(texts.iter().any(|t| t.contains("Open in Maps")));
+        assert!(texts.iter().any(|t| t == "Copy"));
+
+        // Clicking inside the popover must NOT close the viewer.
+        let inside = card.center();
+        for pressed in [true, false] {
+            app.actions.clear();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(inside),
+                        egui::Event::PointerButton {
+                            pos: inside,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| show(&mut app, ui.ctx()),
+            );
+            out.textures_delta.clear();
+            assert!(
+                !app.actions
+                    .iter()
+                    .any(|a| matches!(a, Action::CloseImagePreview)),
+                "click inside EXIF popover must not close viewer (pressed={pressed}): {:?}",
+                app.actions
+            );
+        }
+
+        // Light theme renders cleanly too.
+        app.palette = crate::theme::Palette::light();
+        crate::theme::apply(&ctx, &app.palette);
+        app.actions.clear();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| show(&mut app, ui.ctx()),
+        );
+        let light_texts = collect_text_shapes(&out.shapes);
+        out.textures_delta.clear();
+        assert!(
+            light_texts
+                .iter()
+                .any(|t| t.contains("Apple iPhone 16 Pro"))
+        );
+        assert!(light_texts.iter().any(|t| t.contains("Display P3")));
     }
 }

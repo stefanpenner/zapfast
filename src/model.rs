@@ -3276,6 +3276,10 @@ pub enum Action {
     ImageActualSize,
     ZoomImageOut,
     FitImage,
+    /// Toggles the floating EXIF inspector popover in the image viewer.
+    ToggleImageExif,
+    /// Closes the floating EXIF inspector popover while keeping the viewer open.
+    CloseImageExif,
     CloseImagePreview,
     /// Shows a downloaded sticker large, with a favorite toggle.
     PreviewSticker(PathBuf),
