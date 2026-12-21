@@ -325,6 +325,22 @@ fn header(
             } => Some(motion.clone()),
             _ => None,
         });
+    let hd = !clip
+        && item.map_or_else(
+            || {
+                app.conversations
+                    .get(chat)
+                    .and_then(|conversation| conversation.message(&message))
+                    .is_some_and(|row| {
+                        matches!(row.content, crate::model::Content::Image { .. })
+                            && row
+                                .content
+                                .media()
+                                .is_some_and(|media| media.hd && media.path.is_some())
+                    })
+            },
+            |item| item.hd,
+        );
     ui.horizontal(|ui| {
         // The actions are laid out from the right edge first, and the title
         // takes what is left of the row, truncated: a long chat name used to
@@ -553,16 +569,65 @@ fn header(
             // Last, so it takes what the actions left, scrolling if it needs
             // more rather than drawn under them.
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                crate::ui::widgets::scrolling_text(
-                    ui,
-                    &title,
-                    theme::semibold(14.0),
-                    palette.text,
-                    palette.overlay,
-                );
+                let pill_w = hd.then(|| hd_pill_width(ui, &palette));
+                let spacing = ui.spacing().item_spacing.x;
+                let show_hd = pill_w.is_some_and(|w| ui.available_width() >= w + spacing + 24.0);
+                let title_limit = if let Some(w) = pill_w.filter(|_| show_hd) {
+                    (ui.available_width() - w - spacing).max(1.0)
+                } else {
+                    ui.available_width().max(1.0)
+                };
+                ui.scope(|ui| {
+                    ui.set_max_width(title_limit);
+                    crate::ui::widgets::scrolling_text(
+                        ui,
+                        &title,
+                        theme::semibold(14.0),
+                        palette.text,
+                        palette.overlay,
+                    );
+                });
+                if show_hd {
+                    hd_pill(ui, &palette);
+                }
             });
         });
     });
+}
+
+fn hd_pill_width(ui: &egui::Ui, palette: &theme::Palette) -> f32 {
+    ui.painter()
+        .layout_no_wrap("HD".to_owned(), theme::semibold(10.5), palette.text)
+        .size()
+        .x
+        + 12.0
+}
+
+/// Small subtle bordered `HD` pill beside the viewer's title when showing an HD photo.
+fn hd_pill(ui: &mut egui::Ui, palette: &theme::Palette) {
+    let label = ui
+        .painter()
+        .layout_no_wrap("HD".to_owned(), theme::semibold(10.5), palette.text);
+    let size = vec2(label.size().x + 12.0, 19.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), "HD"));
+    let radius = rect.height() / 2.0;
+    ui.painter()
+        .rect_filled(rect, radius, palette.secondary.gamma_multiply(0.14));
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, palette.secondary.gamma_multiply(0.45)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().galley(
+        pos2(
+            rect.center().x - label.size().x / 2.0,
+            rect.center().y - label.size().y / 2.0,
+        ),
+        label,
+        palette.text,
+    );
 }
 
 /// Plays a motion photo's clip over the photo, or goes back to the photo
@@ -1220,6 +1285,7 @@ mod tile_tests {
                     id: "crop-fixture".into(),
                     timestamp: 0,
                     video,
+                    hd: false,
                     path: None,
                     thumbnail: Some(png.into_inner()),
                     sender: String::new(),
@@ -1305,6 +1371,7 @@ mod tile_tests {
                 card: None,
                 timestamp: 0,
                 video: false,
+                hd: false,
                 path: Some(path.clone()),
                 thumbnail: None,
                 sender: String::new(),
@@ -1365,6 +1432,7 @@ mod tile_tests {
             id: "m1".into(),
             timestamp: 0,
             video: false,
+            hd: false,
             path: Some(PathBuf::from("/photos/a.jpg")),
             thumbnail: Some(vec![1, 2, 3]),
             sender: String::new(),
@@ -1954,6 +2022,85 @@ mod tests {
             field_panels(stage, stage)
                 .iter()
                 .all(|panel| panel.area() == 0.0)
+        );
+    }
+
+    #[test]
+    fn hd_badge_renders_in_viewer_header_only_for_hd_photos() {
+        fn has_hd_label(shapes: &[egui::epaint::ClippedShape]) -> bool {
+            fn visit(shape: &egui::Shape) -> bool {
+                match shape {
+                    egui::Shape::Text(text) => text.galley.text() == "HD",
+                    egui::Shape::Vec(items) => items.iter().any(visit),
+                    _ => false,
+                }
+            }
+            shapes.iter().any(|clipped| visit(&clipped.shape))
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(dir.path()),
+            crate::settings::Settings::default(),
+        );
+        let chat = "1@s.whatsapp.net";
+        app.chats
+            .push(crate::model::Chat::new(chat.into(), "Ada".into()));
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+
+        let render_header = |app: &mut App, hd: bool, clip: bool| {
+            let preview = PreviewState::new(
+                Some(std::path::PathBuf::from("/fixture/photo-hd.jpg")),
+                chat.into(),
+                "m1".into(),
+            );
+            let item = MediaItem {
+                id: "m1".into(),
+                card: None,
+                timestamp: 100,
+                video: clip,
+                hd,
+                path: Some(std::path::PathBuf::from("/fixture/photo-hd.jpg")),
+                thumbnail: None,
+                sender: chat.into(),
+                sender_name: None,
+            };
+            let mut actions = Vec::new();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, HEADER))),
+                    ..Default::default()
+                },
+                |ui| {
+                    header(app, ui, &preview, Some(&item), chat, clip, &mut actions);
+                },
+            );
+            output.textures_delta.clear();
+            has_hd_label(&output.shapes)
+        };
+
+        assert!(
+            render_header(&mut app, true, false),
+            "HD photo shows the HD pill in the viewer header"
+        );
+        assert!(
+            !render_header(&mut app, false, false),
+            "standard photo does not show the HD pill"
+        );
+        assert!(
+            !render_header(&mut app, true, true),
+            "video clip does not show the HD pill"
+        );
+
+        // Even with a very long chat title, the scrolling title reserves room so
+        // the HD pill stays visible beside it.
+        app.chats[0].name =
+            "A remarkably long group chat title that overflows the viewer header bar".into();
+        assert!(
+            render_header(&mut app, true, false),
+            "HD pill remains visible beside a long scrolling title"
         );
     }
 }

@@ -1328,6 +1328,7 @@ mod tests {
                     card: None,
                     chat: chat.clone(),
                     id: id.into(),
+                    hd: false,
                     result: Err("offline".into()),
                 })
                 .await;
@@ -1348,6 +1349,7 @@ mod tests {
                 height: Some(512),
                 album: None,
                 path: None,
+                hd: false,
                 state: MediaState::Idle,
             },
             animated: false,
@@ -1423,6 +1425,7 @@ mod tests {
                 card: None,
                 chat: chat.clone(),
                 id: "s3".into(),
+                hd: false,
                 result: Err(
                     "received a server error response: code=429, text='rate-overlimit'".into(),
                 ),
@@ -1453,6 +1456,7 @@ mod tests {
                 card: None,
                 chat: chat.clone(),
                 id: "s1".into(),
+                hd: false,
                 result: Err("Download failed with status: 403".into()),
             })
             .await;
@@ -1482,6 +1486,7 @@ mod tests {
                 card: None,
                 chat: chat.clone(),
                 id: "s1".into(),
+                hd: false,
                 result: Err(
                     "received a server error response: code=429, text='rate-overlimit'".into(),
                 ),
@@ -1582,6 +1587,7 @@ mod tests {
                 card: None,
                 chat: chat.clone(),
                 id: "s1".into(),
+                hd: false,
                 result: Err("Download failed with status: 403".into()),
             })
             .await;
@@ -1619,6 +1625,7 @@ mod tests {
                 card: None,
                 chat: chat.clone(),
                 id: "s1".into(),
+                hd: false,
                 result: Err("Download failed with status: 403".into()),
             })
             .await;
@@ -1636,6 +1643,7 @@ mod tests {
                 card: None,
                 chat: chat.clone(),
                 id: "s1".into(),
+                hd: false,
                 result: Ok(file),
             })
             .await;
@@ -1664,6 +1672,7 @@ mod tests {
                     card: None,
                     chat,
                     id,
+                    hd: false,
                     result: Ok(file),
                 })
                 .await;
@@ -1715,6 +1724,7 @@ mod tests {
                 height: Some(512),
                 album: None,
                 path: Some(path.clone()),
+                hd: false,
                 state: MediaState::Idle,
             },
             animated: false,

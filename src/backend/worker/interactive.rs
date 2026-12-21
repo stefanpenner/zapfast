@@ -886,7 +886,13 @@ mod tests {
         let key = (PEER.to_owned(), "carousel".to_owned(), Some(1));
         worker.downloads.insert(key.clone());
         let path = std::path::PathBuf::from("/cache/zapfast/media/carousel-card-1.jpg");
-        worker.downloaded(PEER.into(), "carousel".into(), Some(1), Ok(path.clone()));
+        worker.downloaded(
+            PEER.into(),
+            "carousel".into(),
+            Some(1),
+            false,
+            Ok(path.clone()),
+        );
         assert!(!worker.downloads.contains(&key));
         assert_eq!(
             worker.archive.carousel_media_paths().unwrap(),

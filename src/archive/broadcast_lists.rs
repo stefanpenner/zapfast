@@ -353,6 +353,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: Default::default(),
             },
         }

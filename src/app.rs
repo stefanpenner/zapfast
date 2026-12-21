@@ -5150,8 +5150,9 @@ impl App {
                 card,
                 chat,
                 message,
+                hd,
                 result,
-            } => self.handle_media(&chat, &message, card, result),
+            } => self.handle_media(&chat, &message, card, hd, result),
             Event::DownloadProgress {
                 chat,
                 message,
@@ -6710,6 +6711,7 @@ impl App {
         chat: &str,
         id: &str,
         card: Option<usize>,
+        hd: bool,
         result: Result<PathBuf, String>,
     ) {
         // Taken before the message's media is borrowed for the rest.
@@ -6737,6 +6739,7 @@ impl App {
             && let Some(media) = row.content.media_at_mut(card)
         {
             media.path = Some(path.clone());
+            media.hd = hd;
             media.state = MediaState::Idle;
         }
         // The album can hold a message the transcript has not paged in, so its
@@ -6754,6 +6757,7 @@ impl App {
                         .find(|item| item.id == id && item.card.is_none())
                     {
                         item.path = Some(path.clone());
+                        item.hd = hd;
                     }
                     // The viewer may be showing that item, waiting for its
                     // file: give it the file too, or it keeps offering the
@@ -6809,6 +6813,7 @@ impl App {
             match result {
                 Ok(path) => {
                     media.path = Some(path.clone());
+                    media.hd = hd;
                     media.state = MediaState::Idle;
                     Ok(path)
                 }
@@ -19118,6 +19123,7 @@ mod tests {
                 id: format!("m{index}"),
                 timestamp: index as i64,
                 video: false,
+                hd: false,
                 path: Some(PathBuf::from(format!("/fixture/{index}.png"))),
                 thumbnail: None,
                 sender: String::new(),
@@ -19218,6 +19224,7 @@ mod tests {
                 card: None,
                 chat: "1@s.whatsapp.net".into(),
                 message: "m2".into(),
+                hd: false,
                 result: Ok(PathBuf::from("/fixture/2.png")),
             })
             .unwrap();
@@ -19234,6 +19241,55 @@ mod tests {
             app.viewer_media[2].path.as_deref(),
             Some(std::path::Path::new("/fixture/2.png")),
             "and so does the album"
+        );
+        assert!(!app.viewer_media[2].hd);
+
+        // A live HD upgrade flips `hd` to true in both the album item and the
+        // open conversation row immediately.
+        let chat = "1@s.whatsapp.net";
+        let mut row = message(chat, "m2", 2);
+        row.content = Content::Image {
+            caption: None,
+            motion: None,
+            media: Media {
+                mime: "image/png".into(),
+                size: 10,
+                width: Some(800),
+                height: Some(600),
+                album: None,
+                path: Some(PathBuf::from("/fixture/2.png")),
+                hd: false,
+                state: MediaState::Idle,
+            },
+        };
+        app.conversations
+            .entry(chat.into())
+            .or_default()
+            .messages
+            .push(row);
+        events
+            .send(Event::Media {
+                card: None,
+                chat: chat.into(),
+                message: "m2".into(),
+                hd: true,
+                result: Ok(PathBuf::from("/fixture/2-hd.png")),
+            })
+            .unwrap();
+        app.handle_events();
+        assert!(app.viewer_media[2].hd, "viewer album item upgraded to HD");
+        assert_eq!(
+            app.image_preview.as_ref().unwrap().path(),
+            Some(std::path::Path::new("/fixture/2-hd.png")),
+            "open viewer reloads the HD file"
+        );
+        assert!(
+            app.conversations[chat]
+                .message("m2")
+                .and_then(|m| m.content.media())
+                .is_some_and(|m| m.hd
+                    && m.path.as_deref() == Some(std::path::Path::new("/fixture/2-hd.png"))),
+            "conversation bubble upgraded to HD"
         );
     }
 
@@ -19298,6 +19354,7 @@ mod tests {
                 card: None,
                 chat: "1@s.whatsapp.net".into(),
                 message: "m2".into(),
+                hd: false,
                 result: Err("403 Forbidden".into()),
             })
             .unwrap();
@@ -19315,6 +19372,7 @@ mod tests {
                 card: None,
                 chat: "1@s.whatsapp.net".into(),
                 message: "m2".into(),
+                hd: false,
                 result: Ok(PathBuf::from("/fixture/2.png")),
             })
             .unwrap();
@@ -19380,6 +19438,7 @@ mod tests {
                 card: None,
                 chat: chat.clone(),
                 message: "m2".into(),
+                hd: false,
                 result: Err("Download timed out".into()),
             })
             .unwrap();
@@ -19632,6 +19691,7 @@ mod tests {
             id: id.into(),
             timestamp: 0,
             video: false,
+            hd: false,
             path: Some(PathBuf::from(format!("/fixture/{id}.png"))),
             thumbnail: None,
             sender: String::new(),
@@ -19654,6 +19714,7 @@ mod tests {
                 card: None,
                 chat: chat.into(),
                 message: "m1".into(),
+                hd: false,
                 result: Err("404".into()),
             },
             Event::MessageDeleted {
@@ -19875,6 +19936,7 @@ mod tests {
             width: None,
             height: None,
             path,
+            hd: false,
             state: MediaState::Idle,
         };
         let mut rows = Vec::new();
@@ -20058,6 +20120,7 @@ mod tests {
                             width: None,
                             height: None,
                             path: Some(path.clone()),
+                            hd: false,
                             state: MediaState::Idle,
                         },
                     };
@@ -20585,6 +20648,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: Some(path.clone()),
+                hd: false,
                 state: crate::model::MediaState::Idle,
             },
         };
@@ -22900,6 +22964,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: path.map(PathBuf::from),
+                hd: false,
                 state: MediaState::Idle,
             },
             seconds: Some(3),
@@ -22947,7 +23012,7 @@ mod tests {
             Command::Download { message, .. } if message == "second"
         ));
 
-        app.handle_media(chat, "second", None, Ok(PathBuf::from("second.ogg")));
+        app.handle_media(chat, "second", None, false, Ok(PathBuf::from("second.ogg")));
         assert!(
             app.actions.iter().any(|action| matches!(
                 action,
@@ -23039,7 +23104,7 @@ mod tests {
             app.actions.is_empty(),
             "a clip from before does not carry on"
         );
-        app.handle_media(chat, "third", None, Ok(PathBuf::from("third.ogg")));
+        app.handle_media(chat, "third", None, false, Ok(PathBuf::from("third.ogg")));
         assert!(app.actions.is_empty(), "nor does one that lands later");
 
         app.voice_chat = Some(chat.into());
@@ -23061,7 +23126,7 @@ mod tests {
             .or_default()
             .merge(vec![voice(chat, "next", 1, None)], false);
         app.voice_wanted = Some((chat.into(), "next".into(), Instant::now()));
-        app.handle_media(chat, "next", None, Err("404".into()));
+        app.handle_media(chat, "next", None, false, Err("404".into()));
         assert!(app.voice_wanted.is_none());
         assert!(!app.wants_quiet(), "music resumes");
 
@@ -23129,6 +23194,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: Some(cache.join("photo.jpg")),
+                hd: false,
                 state: MediaState::Idle,
             },
         };
@@ -23232,6 +23298,7 @@ mod tests {
                     height: None,
                     album: None,
                     path,
+                    hd: false,
                     state,
                 },
             },
@@ -23289,6 +23356,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: MediaState::Idle,
             },
             seconds: Some(3),
@@ -23313,6 +23381,7 @@ mod tests {
                 card: None,
                 chat: chat.into(),
                 message: "clip".into(),
+                hd: false,
                 result: Ok(path.clone()),
             })
             .unwrap();
@@ -23368,6 +23437,7 @@ mod tests {
             width: None,
             height: None,
             path: Some(path.clone()),
+            hd: false,
             state: MediaState::Idle,
         };
         app.conversations.entry(chat.into()).or_default().messages = vec![Message {
@@ -23454,6 +23524,7 @@ mod tests {
             width: None,
             height: None,
             path: Some(photo.clone()),
+            hd: false,
             state: MediaState::Idle,
         };
         app.conversations.entry(chat.into()).or_default().messages = vec![Message {
@@ -23516,6 +23587,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: MediaState::Idle,
             },
         };
@@ -23544,6 +23616,7 @@ mod tests {
                 card: None,
                 chat: chat.into(),
                 message: "picture".into(),
+                hd: false,
                 result: Err("Download timed out".into()),
             })
             .unwrap();
@@ -23607,6 +23680,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: MediaState::Idle,
             }),
             ..Default::default()
@@ -23670,6 +23744,7 @@ mod tests {
                 card: Some(1),
                 chat: chat.into(),
                 message: "carousel".into(),
+                hd: false,
                 result: Ok(path.clone()),
             })
             .unwrap();
@@ -25905,6 +25980,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: MediaState::Idle,
             },
         };
@@ -26950,6 +27026,7 @@ mod tests {
                     width: None,
                     height: None,
                     path: None,
+                    hd: false,
                     state: MediaState::Idle,
                 },
             },
@@ -27284,6 +27361,7 @@ mod tests {
                     width: None,
                     height: None,
                     path: None,
+                    hd: false,
                     state: MediaState::Idle,
                 },
             },
@@ -27316,6 +27394,7 @@ mod tests {
                 card: None,
                 chat: ada.into(),
                 message: "photo".into(),
+                hd: false,
                 result: Ok(PathBuf::from("photo.jpg")),
             })
             .unwrap();
@@ -28296,6 +28375,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: MediaState::Idle,
             },
             animated: false,
@@ -28317,6 +28397,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: Some("/sticker.webp".into()),
+                hd: false,
                 state: MediaState::Idle,
             },
             animated: true,
@@ -29238,6 +29319,7 @@ mod name_tests {
                     height: None,
                     album: None,
                     path: path.map(Into::into),
+                    hd: false,
                     state: Default::default(),
                 },
                 seconds: Some(3),
@@ -29541,6 +29623,7 @@ mod name_tests {
                     width: None,
                     height: None,
                     path: None,
+                    hd: false,
                     state: MediaState::Idle,
                     album: None,
                 },

@@ -1127,6 +1127,7 @@ pub enum Command {
         card: Option<usize>,
         chat: ChatId,
         id: String,
+        hd: bool,
         result: Result<PathBuf, String>,
     },
     /// Internal background HD photo upgrade result.
@@ -1603,6 +1604,7 @@ pub enum Event {
         card: Option<usize>,
         chat: ChatId,
         message: String,
+        hd: bool,
         result: Result<PathBuf, String>,
     },
     /// How far an attachment download has got, for its ring.

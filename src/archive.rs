@@ -1493,6 +1493,29 @@ impl Archive {
         card: Option<usize>,
         path: Option<&Path>,
     ) -> Result<Option<Message>> {
+        self.write_media_path(chat, id, card, path, None)
+    }
+
+    /// Records a downloaded attachment's local path and whether it is WhatsApp's HD copy.
+    pub fn put_media_download(
+        &self,
+        chat: &str,
+        id: &str,
+        card: Option<usize>,
+        path: &Path,
+        hd: bool,
+    ) -> Result<Option<Message>> {
+        self.write_media_path(chat, id, card, Some(path), Some(hd))
+    }
+
+    fn write_media_path(
+        &self,
+        chat: &str,
+        id: &str,
+        card: Option<usize>,
+        path: Option<&Path>,
+        hd: Option<bool>,
+    ) -> Result<Option<Message>> {
         let Some(mut message) = self.message(chat, id)? else {
             return Ok(None);
         };
@@ -1500,6 +1523,11 @@ impl Archive {
             return Ok(None);
         };
         media.path = path.map(Path::to_path_buf);
+        match (path, hd) {
+            (None, _) => media.hd = false,
+            (Some(_), Some(hd)) => media.hd = hd,
+            (Some(_), None) => {}
+        }
         if self.set_content(chat, id, &message.content, message.edited)? {
             Ok(Some(message))
         } else {
@@ -4736,6 +4764,7 @@ pub(crate) mod tests {
             height: None,
             album: None,
             path: None,
+            hd: false,
             state: crate::model::MediaState::Idle,
         };
         let mut plain = message("1@s.whatsapp.net", "m1", 10, false);
@@ -5591,6 +5620,7 @@ pub(crate) mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: crate::model::MediaState::Idle,
             },
         };
@@ -5660,6 +5690,7 @@ pub(crate) mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: crate::model::MediaState::Idle,
             },
         };
@@ -5779,6 +5810,7 @@ pub(crate) mod tests {
                     height: None,
                     album: None,
                     path: None,
+                    hd: false,
                     state: crate::model::MediaState::Idle,
                 },
             };
@@ -5903,6 +5935,7 @@ pub(crate) mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: crate::model::MediaState::Idle,
             },
         };
@@ -5956,6 +5989,7 @@ pub(crate) mod tests {
                     height: None,
                     album: None,
                     path: None,
+                    hd: false,
                     state: crate::model::MediaState::Idle,
                 },
             };
@@ -6192,6 +6226,7 @@ pub(crate) mod tests {
             height: None,
             album: None,
             path: Some(PathBuf::from(format!("/cache/zapfast/media/{name}.jpg"))),
+            hd: false,
             state: Default::default(),
         };
         let card = |image: crate::model::Media| crate::model::InteractiveCard {
@@ -7408,6 +7443,7 @@ pub(crate) mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: Default::default(),
             },
         };
@@ -7463,6 +7499,7 @@ pub(crate) mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: Default::default(),
             },
         };
@@ -7664,6 +7701,7 @@ pub(crate) mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: Default::default(),
             },
         };
@@ -7779,6 +7817,7 @@ pub(crate) mod tests {
                         height: None,
                         album: None,
                         path: None,
+                        hd: false,
                         state: Default::default(),
                     },
                 }
@@ -7838,6 +7877,7 @@ pub(crate) mod tests {
                     height: Some(2),
                     album: None,
                     path: None,
+                    hd: false,
                     state: Default::default(),
                 },
                 motion: None,
@@ -7893,6 +7933,7 @@ pub(crate) mod tests {
                     height: None,
                     album: None,
                     path: None,
+                    hd: false,
                     state: Default::default(),
                 },
                 seconds: Some(12),
@@ -7990,6 +8031,7 @@ mod sticker_tests {
                     height: Some(512),
                     album: None,
                     path: path.map(std::path::PathBuf::from),
+                    hd: false,
                     state: MediaState::Idle,
                 },
                 animated: false,
@@ -8171,6 +8213,7 @@ mod media_path_tests {
                     height: None,
                     album: None,
                     path: None,
+                    hd: false,
                     state: MediaState::Idle,
                 },
                 caption: None,
@@ -8290,6 +8333,7 @@ mod media_path_tests {
             width: None,
             height: None,
             path,
+            hd: false,
             state: MediaState::Idle,
         };
         let archive = Archive::in_memory().expect("opens");
@@ -8428,6 +8472,7 @@ mod media_path_tests {
             width: None,
             height: None,
             path: None,
+            hd: false,
             state: Default::default(),
         };
         let rows = [

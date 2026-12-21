@@ -235,6 +235,7 @@ fn media(mime: &str, size: u64, width: Option<u32>, height: Option<u32>) -> Medi
         height,
         album: None,
         path: None,
+        hd: false,
         state: Default::default(),
     }
 }
@@ -7399,6 +7400,7 @@ mod tests {
                     height: Some(480),
                     album: Some("album-fixture".into()),
                     path: None,
+                    hd: false,
                     state: crate::model::MediaState::Idle,
                 },
             };
@@ -7791,6 +7793,7 @@ mod tests {
                     height: Some(480),
                     album: Some("album-fixture".into()),
                     path: None,
+                    hd: false,
                     state: crate::model::MediaState::Idle,
                 },
             };
@@ -10017,6 +10020,7 @@ mod tests {
                     height: Some(480),
                     album: Some("album-fixture".into()),
                     path: None,
+                    hd: false,
                     state: crate::model::MediaState::Idle,
                 },
             };
@@ -16568,6 +16572,7 @@ mod tests {
                         card: None,
                         chat: chat.clone(),
                         message: "ada-sticker".into(),
+                        hd: false,
                         result: Ok(path.clone()),
                     })
                     .unwrap();

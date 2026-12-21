@@ -10231,8 +10231,9 @@ impl Worker {
                 card,
                 chat,
                 id,
+                hd,
                 result,
-            } => self.downloaded(chat, id, card, result),
+            } => self.downloaded(chat, id, card, hd, result),
             Command::HdPhotoUpgraded {
                 session,
                 chat,
@@ -11630,6 +11631,7 @@ impl Worker {
                 chat,
                 id,
                 card,
+                false,
                 Err(crate::i18n::gettext(self.locale, "Not connected to WhatsApp").into_owned()),
             );
             return;
@@ -11640,6 +11642,7 @@ impl Worker {
                 chat,
                 id,
                 card,
+                false,
                 Err(
                     crate::i18n::gettext(self.locale, "Attachment download keys are missing")
                         .into_owned(),
@@ -11660,6 +11663,7 @@ impl Worker {
                     chat,
                     id,
                     card,
+                    false,
                     Err(
                         crate::i18n::gettext(self.locale, "This card has no downloadable image")
                             .into_owned(),
@@ -11712,6 +11716,7 @@ impl Worker {
                     chat,
                     id,
                     card,
+                    false,
                     Err(
                         crate::i18n::gettext(self.locale, "This message has no downloadable file")
                             .into_owned(),
@@ -11738,7 +11743,13 @@ impl Worker {
             None
         };
         if !manual && attachment_is_too_large(downloadable.file_length()) {
-            self.downloaded(chat, id, card, Err(ATTACHMENT_LIMIT_ERROR.to_owned()));
+            self.downloaded(
+                chat,
+                id,
+                card,
+                false,
+                Err(ATTACHMENT_LIMIT_ERROR.to_owned()),
+            );
             return;
         }
         let limit = if manual {
@@ -11890,9 +11901,10 @@ impl Worker {
             } else {
                 None
             };
-            let result = match hd_result {
-                Some(downloaded) => Ok(downloaded),
-                None => {
+            let (hd, result) = match hd_result {
+                Some(downloaded) => (true, Ok(downloaded)),
+                None => (
+                    false,
                     with_attachment_deadline(deadline, async {
                         match fetch_attachment(
                             &client,
@@ -11941,13 +11953,14 @@ impl Worker {
                             }
                         }
                     })
-                    .await
-                }
+                    .await,
+                ),
             };
             let _ = commands.send(Command::Downloaded {
                 card,
                 chat,
                 id,
+                hd,
                 result,
             });
         });
@@ -12010,7 +12023,7 @@ impl Worker {
         let standard_mime = match self.archive.message(chat, parent).ok().flatten() {
             Some(message) => match message.content {
                 Content::Image { media, .. } => match media.path {
-                    Some(path) if !is_hd_media_path(chat, parent, &path) => media.mime,
+                    Some(path) if !media.hd && !is_hd_media_path(chat, parent, &path) => media.mime,
                     _ => return,
                 },
                 _ => return,
@@ -12119,7 +12132,7 @@ impl Worker {
             });
         let saved = self
             .archive
-            .put_media_path_at(&chat, &id, None, Some(&new_path))
+            .put_media_download(&chat, &id, None, &new_path, true)
             .map(|message| message.is_some());
         match self.record_download(new_path, saved) {
             Ok(path) => {
@@ -12133,6 +12146,7 @@ impl Worker {
                     card: None,
                     chat,
                     message: id,
+                    hd: true,
                     result: Ok(path),
                 });
             }
@@ -12251,6 +12265,7 @@ impl Worker {
         chat: ChatId,
         id: String,
         card: Option<usize>,
+        hd: bool,
         result: Result<PathBuf, String>,
     ) {
         self.downloads.remove(&(chat.clone(), id.clone(), card));
@@ -12278,7 +12293,7 @@ impl Worker {
         let result = result.and_then(|path| {
             let saved = self
                 .archive
-                .put_media_path_at(&chat, &id, card, Some(&path))
+                .put_media_download(&chat, &id, card, &path, hd)
                 .map(|message| message.is_some());
             self.record_download(path, saved)
         });
@@ -12290,15 +12305,17 @@ impl Worker {
         }
         let result = result.map_err(|error| failure_text(self.locale, &error));
         let result_ok = result.is_ok();
-        let upgrade_hd = card.is_none()
-            && self.pending_hd_upgrades.remove(&(chat.clone(), id.clone()))
-            && result_ok;
+        let hd = hd && result_ok;
+        let had_pending =
+            card.is_none() && self.pending_hd_upgrades.remove(&(chat.clone(), id.clone()));
+        let upgrade_hd = had_pending && !hd && result_ok;
         let upgrade_chat = upgrade_hd.then(|| chat.clone());
         let upgrade_id = upgrade_hd.then(|| id.clone());
         self.emit(Event::Media {
             card,
             chat,
             message: id,
+            hd,
             result,
         });
         if let (Some(chat), Some(id)) = (upgrade_chat, upgrade_id) {
@@ -14506,6 +14523,7 @@ fn media(
         height,
         album: None,
         path: None,
+        hd: false,
         state: Default::default(),
     }
 }
@@ -19925,6 +19943,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: crate::model::MediaState::Idle,
             },
         };
@@ -19991,6 +20010,7 @@ mod tests {
                     height: None,
                     album: None,
                     path,
+                    hd: false,
                     state: crate::model::MediaState::Idle,
                 },
             };
@@ -20068,6 +20088,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: Some(std_path.clone()),
+                hd: false,
                 state: crate::model::MediaState::Idle,
             },
         };
@@ -20091,7 +20112,7 @@ mod tests {
                 .pending_hd_upgrades
                 .contains(&(chat.into(), "p1".into()))
         );
-        worker.downloaded(chat.into(), "p1".into(), None, Ok(std_path.clone()));
+        worker.downloaded(chat.into(), "p1".into(), None, false, Ok(std_path.clone()));
         assert!(worker.downloads.is_empty());
         assert!(
             worker
@@ -20100,14 +20121,22 @@ mod tests {
         );
         assert!(matches!(
             events.try_recv(),
-            Ok(Event::Media { result: Ok(_), .. })
+            Ok(Event::Media {
+                hd: false,
+                result: Ok(_),
+                ..
+            })
         ));
         worker.downloads.insert((chat.into(), "p1".into(), None));
-        worker.downloaded(chat.into(), "p1".into(), None, Err("failed".into()));
+        worker.downloaded(chat.into(), "p1".into(), None, false, Err("failed".into()));
         assert!(worker.pending_hd_upgrades.is_empty());
         assert!(matches!(
             events.try_recv(),
-            Ok(Event::Media { result: Err(_), .. })
+            Ok(Event::Media {
+                hd: false,
+                result: Err(_),
+                ..
+            })
         ));
 
         // A failed upgrade never clobbers the working standard copy or emits an error event.
@@ -20154,7 +20183,10 @@ mod tests {
         assert!(hd_path.exists(), "new HD cache file kept");
         let updated = worker.archive.message(chat, "p1").unwrap().unwrap();
         match updated.content {
-            Content::Image { media, .. } => assert_eq!(media.path, Some(hd_path.clone())),
+            Content::Image { media, .. } => {
+                assert_eq!(media.path, Some(hd_path.clone()));
+                assert!(media.hd);
+            }
             other => panic!("unexpected {other:?}"),
         }
         match events.try_recv().expect("Event::Media emitted") {
@@ -20162,10 +20194,12 @@ mod tests {
                 card: None,
                 chat: ev_chat,
                 message,
+                hd,
                 result,
             } => {
                 assert_eq!(ev_chat, chat);
                 assert_eq!(message, "p1");
+                assert!(hd);
                 assert_eq!(result, Ok(hd_path));
             }
             other => panic!("unexpected event {other:?}"),
@@ -20189,6 +20223,7 @@ mod tests {
                     height: None,
                     album: None,
                     path: Some(shared_std.clone()),
+                    hd: false,
                     state: crate::model::MediaState::Idle,
                 },
             };
@@ -20249,6 +20284,7 @@ mod tests {
                 height: None,
                 album: None,
                 path: Some(lid_std.clone()),
+                hd: false,
                 state: crate::model::MediaState::Idle,
             },
         };
@@ -20269,7 +20305,10 @@ mod tests {
         assert!(lid_hd.exists(), "HD file kept after LID reconciliation");
         let canonical = worker.archive.message(pn_chat, "lid-p").unwrap().unwrap();
         match canonical.content {
-            Content::Image { media, .. } => assert_eq!(media.path, Some(lid_hd.clone())),
+            Content::Image { media, .. } => {
+                assert_eq!(media.path, Some(lid_hd.clone()));
+                assert!(media.hd);
+            }
             other => panic!("unexpected {other:?}"),
         }
         match events.try_recv().expect("Event::Media on canonical chat") {
@@ -20277,14 +20316,137 @@ mod tests {
                 card: None,
                 chat: ev_chat,
                 message,
+                hd,
                 result,
             } => {
                 assert_eq!(ev_chat, pn_chat);
                 assert_eq!(message, "lid-p");
+                assert!(hd);
                 assert_eq!(result, Ok(lid_hd));
             }
             other => panic!("unexpected event {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn hd_badge_tracks_hd_download_upgrade_and_standard_fallback() {
+        let (mut worker, events, _inbox, _wa) = receipt_tests::worker();
+        let chat = receipt_tests::PEER;
+        worker.archive.ensure_chat(chat, "Peer").unwrap();
+
+        let cache = worker.dirs.media_cache_dir();
+        std::fs::create_dir_all(&cache).unwrap();
+
+        let insert_photo = |worker: &Worker, id: &str, ts: i64| {
+            let mut photo = crate::archive::tests::message(chat, id, ts, false);
+            photo.content = Content::Image {
+                motion: None,
+                caption: None,
+                media: crate::model::Media {
+                    mime: "image/jpeg".into(),
+                    size: 16,
+                    width: Some(800),
+                    height: Some(600),
+                    album: None,
+                    path: None,
+                    hd: false,
+                    state: crate::model::MediaState::Idle,
+                },
+            };
+            worker.archive.insert_message(&photo, None).unwrap();
+        };
+
+        // 1. Direct HD download sets `hd = true` in the archive, MediaItem, and Event::Media.
+        insert_photo(&worker, "direct-hd", 10);
+        let direct_hd_path = media_path(&cache, chat, "direct-hd-hd", "image/jpeg", None);
+        std::fs::write(&direct_hd_path, b"hd-bytes").unwrap();
+        worker.downloaded(
+            chat.into(),
+            "direct-hd".into(),
+            None,
+            true,
+            Ok(direct_hd_path.clone()),
+        );
+        let row = worker.archive.message(chat, "direct-hd").unwrap().unwrap();
+        assert!(row.content.media().is_some_and(|m| m.hd));
+        assert!(crate::model::MediaItem::of_message(&row)[0].hd);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Media {
+                hd: true,
+                result: Ok(path),
+                ..
+            }) if path == direct_hd_path
+        ));
+
+        // 2. Relocating a moved HD file preserves `hd = true`; clearing resets it to `false`.
+        let relocated = media_path(&cache, chat, "direct-hd-moved", "image/jpeg", None);
+        std::fs::write(&relocated, b"hd-bytes").unwrap();
+        worker
+            .archive
+            .put_media_path_at(chat, "direct-hd", None, Some(&relocated))
+            .unwrap();
+        assert!(
+            worker
+                .archive
+                .message(chat, "direct-hd")
+                .unwrap()
+                .unwrap()
+                .content
+                .media()
+                .is_some_and(|m| m.hd)
+        );
+        worker
+            .archive
+            .put_media_path_at(chat, "direct-hd", None, None)
+            .unwrap();
+        assert!(
+            worker
+                .archive
+                .message(chat, "direct-hd")
+                .unwrap()
+                .unwrap()
+                .content
+                .media()
+                .is_some_and(|m| !m.hd && m.path.is_none())
+        );
+
+        // 3. Standard fallback download keeps `hd = false` in archive, MediaItem, and Event::Media.
+        insert_photo(&worker, "fallback", 20);
+        let std_path = media_path(&cache, chat, "fallback", "image/jpeg", None);
+        std::fs::write(&std_path, b"std-bytes").unwrap();
+        worker.downloaded(
+            chat.into(),
+            "fallback".into(),
+            None,
+            false,
+            Ok(std_path.clone()),
+        );
+        let row = worker.archive.message(chat, "fallback").unwrap().unwrap();
+        assert!(row.content.media().is_some_and(|m| !m.hd));
+        assert!(!crate::model::MediaItem::of_message(&row)[0].hd);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Media {
+                hd: false,
+                result: Ok(path),
+                ..
+            }) if path == std_path
+        ));
+
+        // 4. A failed download never reports `hd = true`.
+        insert_photo(&worker, "failed", 30);
+        worker.downloaded(chat.into(), "failed".into(), None, true, Err("boom".into()));
+        let row = worker.archive.message(chat, "failed").unwrap().unwrap();
+        assert!(row.content.media().is_some_and(|m| !m.hd));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::Media {
+                hd: false,
+                result: Err(_),
+                ..
+            })
+        ));
     }
 
     #[tokio::test]
@@ -26020,6 +26182,7 @@ mod receipt_tests {
                     width: None,
                     height: None,
                     path: None,
+                    hd: false,
                     state: Default::default(),
                 },
             },
@@ -26795,6 +26958,7 @@ mod receipt_tests {
                     height: None,
                     album: None,
                     path: None,
+                    hd: false,
                     state: MediaState::Idle,
                 },
                 caption: None,
@@ -26856,6 +27020,7 @@ mod receipt_tests {
                 height: None,
                 album: None,
                 path: None,
+                hd: false,
                 state: MediaState::Idle,
             },
             caption: None,
@@ -30761,6 +30926,7 @@ mod chat_removal_tests {
                 width: None,
                 height: None,
                 path: None,
+                hd: false,
                 state: Default::default(),
             },
         };
@@ -31332,6 +31498,7 @@ mod saved_download_tests {
             height: None,
             album: None,
             path: None,
+            hd: false,
             state: MediaState::Idle,
         };
         message.content = match target {
@@ -31376,6 +31543,7 @@ mod saved_download_tests {
                 message.chat,
                 message.id,
                 (target == Target::Carousel).then_some(0),
+                false,
                 result,
             );
         }
