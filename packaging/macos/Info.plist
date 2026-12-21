@@ -19,6 +19,7 @@
     <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
     <key>NSMicrophoneUsageDescription</key><string>ZapFast uses the microphone for calls and for the voice messages you choose to send.</string>
     <key>NSCameraUsageDescription</key><string>ZapFast uses the camera for the video calls you make and answer, and for the photos you take to send.</string>
+    <key>NSSpeechRecognitionUsageDescription</key><string>ZapFast uses on-device speech recognition to transcribe voice messages you choose to read.</string>
     <key>NSHumanReadableCopyright</key><string>© 2026 Carmine Paolino. Not affiliated with WhatsApp or Meta.</string>
 </dict>
 </plist>

@@ -14,8 +14,8 @@ use crate::app::{App, Conversation, JumpHighlight, KeyScroll, LinkPreviewState, 
 use crate::geo::Spot;
 use crate::markup;
 use crate::model::{
-    Action, Chat, ChatActivity, ChatId, Content, Delivery, Dialog, LinkPreview, Media, MediaState,
-    Message, PickerTab, Scroll,
+    AccountId, Action, Chat, ChatActivity, ChatId, Content, Delivery, Dialog, LinkPreview, Media,
+    MediaState, Message, PickerTab, Scroll,
 };
 use crate::theme::{self, Icon, Palette};
 use crate::wallpaper;
@@ -2849,6 +2849,10 @@ struct View<'a> {
     /// The motion photo of this chat whose clip plays.
     motion_playing: Option<&'a str>,
     player: &'a crate::audio::Player,
+    /// The active account's id, scoping in-memory voice transcripts.
+    account_id: &'a AccountId,
+    /// In-memory on-device voice-note transcripts.
+    voice_transcripts: &'a crate::voice_transcript::TranscriptCache,
     /// The speed this chat's voice messages play at.
     voice_speed: f32,
     video: &'a crate::video::Player,
@@ -3442,6 +3446,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
             .as_ref()
             .filter(|(playing, _)| *playing == chat.id)
             .map(|(_, message)| message.as_str()),
+        account_id: &app.account().id,
+        voice_transcripts: &app.voice_transcripts,
         player: &app.player,
         voice_speed: app.voice_speed_in(Some(&chat.id)),
         video: &app.video,
@@ -6334,6 +6340,11 @@ pub fn speed_chip_id(chat: &str, message: &str) -> egui::Id {
     egui::Id::unique(("speed-chip", chat, message))
 }
 
+/// Where a voice message's on-device transcript pill was drawn, for interaction tests.
+pub fn transcribe_pill_id(chat: &str, message: &str) -> egui::Id {
+    egui::Id::unique(("transcribe-pill", chat, message))
+}
+
 /// Where a speed choice in a voice message's menu was drawn, for
 /// interaction tests.
 pub fn speed_button_id(chat: &str, message: &str, speed: f32) -> egui::Id {
@@ -8591,6 +8602,8 @@ pub(crate) fn list_menu(
         now: crate::util::now(),
         // A row drawn outside the conversation holds still.
         animate: false,
+        account_id: &app.account().id,
+        voice_transcripts: &app.voice_transcripts,
         player: &app.player,
         voice_speed: app.voice_speed_in(Some(&chat.id)),
         video: &app.video,
@@ -13300,10 +13313,23 @@ fn voice_player(
     // The chip appears with the playable clip; the waveform takes its space
     // back while the audio is still downloading.
     let shows_chip = media.path.is_some();
+    let shows_transcribe =
+        voice_note && media.path.is_some() && crate::macos_speech::is_supported();
+    let transcript_state = shows_transcribe
+        .then(|| {
+            view.voice_transcripts
+                .get(view.account_id, &view.chat.id, &message.id)
+        })
+        .flatten();
+    let pills_width = if shows_transcribe {
+        chip + crate::voice_transcript::PILL_GAP + crate::voice_transcript::PILL_WIDTH
+    } else {
+        chip
+    };
     let wave_width = (width
         - button
         - 10.0
-        - if shows_chip { chip + 10.0 } else { 0.0 }
+        - if shows_chip { pills_width + 10.0 } else { 0.0 }
         - if voice_note { 0.0 } else { button + 10.0 })
     .max(0.0);
     let bars: Vec<u8> = if !waveform.is_empty() {
@@ -13537,45 +13563,111 @@ fn voice_player(
             }
             // Speed chip, cycling 1x, 1.5x, and 2x like the phone. The
             // message menu lists every speed, including 1.25x and 1.75x.
+            // On macOS, a downloaded voice note places an on-device `"Aa"`
+            // transcription pill beside it.
             if shows_chip {
                 let speed = view.voice_speed;
                 // The label follows the click at once, faded until this
                 // clip actually plays at that speed.
                 let preparing = view.player.preparing_speed(&message.id);
-                // Reserve the chip's place in the row, then draw it level
+                // Reserve the pills' place in the row, then draw them level
                 // with the middle of the waveform rather than the whole row.
-                let size = vec2(chip, 20.0);
-                let (slot, _) = ui.allocate_exact_size(size, Sense::hover());
+                let speed_size = vec2(chip, 20.0);
+                let group_size = vec2(pills_width, 20.0);
+                let (slot, _) = ui.allocate_exact_size(group_size, Sense::hover());
                 let at = Rect::from_center_size(
                     egui::pos2(slot.center().x, wave_middle.unwrap_or(slot.center().y)),
-                    size,
+                    group_size,
                 );
-                let response = ui
-                    .scope_builder(egui::UiBuilder::new().max_rect(at), |ui| {
-                        speed_pill(ui, view, size, speed, speed > 1.0, preparing)
-                    })
-                    .inner;
-                ui.ctx().data_mut(|data| {
-                    data.insert_temp(speed_chip_id(&view.chat.id, &message.id), response.rect);
-                });
-                controls = controls.union(response.rect);
-                if response.clicked() {
-                    actions.push(speed_action(
-                        view.chat,
-                        crate::audio::next_cycled_speed(speed),
-                    ));
-                }
-                response.on_hover_text(if preparing {
-                    crate::i18n::gettext(view.locale, "Preparing playback speed")
-                } else {
-                    crate::i18n::gettext(
-                        view.locale,
-                        "Playback speed. Right-click for every speed.",
-                    )
-                });
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(at)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = crate::voice_transcript::PILL_GAP;
+                        let response =
+                            speed_pill(ui, view, speed_size, speed, speed > 1.0, preparing);
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(
+                                speed_chip_id(&view.chat.id, &message.id),
+                                response.rect,
+                            );
+                        });
+                        controls = controls.union(response.rect);
+                        if response.clicked() {
+                            actions.push(speed_action(
+                                view.chat,
+                                crate::audio::next_cycled_speed(speed),
+                            ));
+                        }
+                        response.on_hover_text(if preparing {
+                            crate::i18n::gettext(view.locale, "Preparing playback speed")
+                        } else {
+                            crate::i18n::gettext(
+                                view.locale,
+                                "Playback speed. Right-click for every speed.",
+                            )
+                        });
+                        if shows_transcribe {
+                            let pill_size = vec2(crate::voice_transcript::PILL_WIDTH, 20.0);
+                            let pill = crate::voice_transcript::transcribe_pill(
+                                ui,
+                                &palette,
+                                view.locale,
+                                transcript_state,
+                                pill_size,
+                            );
+                            ui.ctx().data_mut(|data| {
+                                data.insert_temp(
+                                    transcribe_pill_id(&view.chat.id, &message.id),
+                                    pill.rect,
+                                );
+                            });
+                            controls = controls.union(pill.rect);
+                            if pill.clicked() {
+                                match transcript_state {
+                                    Some(crate::voice_transcript::TranscriptState::Pending) => {}
+                                    Some(crate::voice_transcript::TranscriptState::Ready {
+                                        ..
+                                    }) => {
+                                        actions.push(Action::ToggleVoiceTranscript {
+                                            chat: view.chat.id.clone(),
+                                            message: message.id.clone(),
+                                        });
+                                    }
+                                    None
+                                    | Some(crate::voice_transcript::TranscriptState::Failed(_)) => {
+                                        if let Some(path) = &media.path {
+                                            actions.push(Action::TranscribeVoice {
+                                                chat: view.chat.id.clone(),
+                                                message: message.id.clone(),
+                                                path: path.clone(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                );
             }
         },
     );
+    let transcript_rect = transcript_state.and_then(|state| {
+        crate::voice_transcript::transcript_block(
+            ui,
+            &palette,
+            view.locale,
+            state,
+            width,
+            &view.chat.id,
+            &message.id,
+            actions,
+        )
+    });
+    if let Some(rect) = transcript_rect {
+        controls = controls.union(rect);
+    }
     // Only this frame's rect: one left from an earlier frame, before the row
     // scrolled or the controls went, would keep its clicks from the row.
     let controls_id = player_controls_id(&view.chat.id, &message.id);
@@ -13597,6 +13689,9 @@ fn voice_player(
             chat: view.chat.id.clone(),
             message: message.id.clone(),
         });
+    }
+    if transcript_rect.is_some() {
+        return None;
     }
     // The time and ticks share the duration's line, as on the phone. A long
     // error leaves them no room, so they keep a line of their own.
@@ -15568,6 +15663,8 @@ END:VCARD"
             contacts: &app.contacts,
             now: 0,
             animate: false,
+            account_id: &app.account().id,
+            voice_transcripts: &app.voice_transcripts,
             player: &app.player,
             voice_speed: app.settings.voice_speed,
             video: &app.video,
@@ -16356,6 +16453,8 @@ END:VCARD"
             contacts: &app.contacts,
             now: 0,
             animate: false,
+            account_id: &app.account().id,
+            voice_transcripts: &app.voice_transcripts,
             player: &app.player,
             voice_speed: app.settings.voice_speed,
             video: &app.video,
@@ -16506,6 +16605,149 @@ END:VCARD"
 
         // Removing the conversation frees its cached ScrollIndex along with it.
         assert!(app.conversations.remove(group_id).is_some());
+    }
+    #[test]
+    fn voice_note_transcribe_pill_and_transcript_block_wire_actions_and_footer() {
+        use crate::voice_transcript::{TranscriptCache, TranscriptKey};
+
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        let chat = Chat::new("1@s.whatsapp.net".into(), "Ada".into());
+        let account = AccountId::from("1");
+        let audio_path = PathBuf::from("/tmp/zapfast-voice-test.ogg");
+        let msg = Message {
+            id: "voice-1".into(),
+            ..message(Content::Audio {
+                media: Media {
+                    path: Some(audio_path.clone()),
+                    state: MediaState::Idle,
+                    mime: "audio/ogg".into(),
+                    size: 4096,
+                    width: None,
+                    height: None,
+                    album: None,
+                    hd: false,
+                },
+                seconds: Some(12),
+                voice_note: true,
+                waveform: vec![20, 50, 80, 40],
+            })
+        };
+
+        let draw = |cache: &TranscriptCache, click: Option<egui::Pos2>| {
+            let mut actions = Vec::new();
+            let mut footer = None;
+            let mut events = Vec::new();
+            if let Some(pos) = click {
+                events.push(egui::Event::PointerMoved(pos));
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: Modifiers::NONE,
+                });
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            with_still_view(|base| {
+                let view = View {
+                    chat: &chat,
+                    account_id: &account,
+                    voice_transcripts: cache,
+                    ..*base
+                };
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            vec2(400.0, 240.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let Content::Audio {
+                            media,
+                            seconds,
+                            waveform,
+                            ..
+                        } = &msg.content
+                        else {
+                            unreachable!();
+                        };
+                        footer = voice_player(
+                            ui,
+                            &view,
+                            &msg,
+                            media,
+                            *seconds,
+                            waveform,
+                            300.0,
+                            56.0,
+                            &mut actions,
+                        );
+                    },
+                );
+                out.textures_delta.clear();
+            });
+            (footer, actions)
+        };
+
+        let mut cache = TranscriptCache::new();
+        let (footer_idle, _) = draw(&cache, None);
+        assert!(
+            footer_idle.is_some(),
+            "inline footer stays beside duration when idle"
+        );
+
+        let pill_rect =
+            ctx.data(|data| data.get_temp::<Rect>(transcribe_pill_id(&chat.id, &msg.id)));
+        if crate::macos_speech::is_supported() {
+            let rect = pill_rect.expect("macOS renders the Aa pill beside the speed chip");
+            let (_, actions) = draw(&cache, Some(rect.center()));
+            assert!(
+                actions.contains(&Action::TranscribeVoice {
+                    chat: chat.id.clone(),
+                    message: msg.id.clone(),
+                    path: audio_path,
+                }),
+                "clicking Aa when idle emits TranscribeVoice, got {actions:?}"
+            );
+
+            // When a transcript is ready & expanded, footer yields to below the block
+            // and clicking Aa toggles collapse.
+            cache.finish_ready(
+                TranscriptKey::new(account.clone(), chat.id.clone(), msg.id.clone()),
+                "See you at dinner".to_owned(),
+            );
+            let (footer_ready, _) = draw(&cache, None);
+            assert!(
+                footer_ready.is_none(),
+                "expanded transcript block moves footer below the block"
+            );
+            let (_, toggle_actions) = draw(&cache, Some(rect.center()));
+            assert!(
+                toggle_actions.contains(&Action::ToggleVoiceTranscript {
+                    chat: chat.id.clone(),
+                    message: msg.id.clone(),
+                }),
+                "clicking Aa when ready emits ToggleVoiceTranscript, got {toggle_actions:?}"
+            );
+
+            // Collapsing restores the inline footer beside duration.
+            cache.toggle_collapsed(&account, &chat.id, &msg.id);
+            let (footer_collapsed, _) = draw(&cache, None);
+            assert!(
+                footer_collapsed.is_some(),
+                "collapsed transcript restores inline footer"
+            );
+        } else {
+            assert!(pill_rect.is_none(), "non-macOS hides the Aa pill");
+        }
     }
 }
 

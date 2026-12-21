@@ -3346,6 +3346,17 @@ pub enum Action {
     CopyImage(PathBuf),
     /// Runs on-device Vision OCR on a downloaded image and copies recognized text.
     RecognizeImageText(PathBuf),
+    /// Runs strictly on-device speech recognition on a downloaded voice note.
+    TranscribeVoice {
+        chat: ChatId,
+        message: String,
+        path: PathBuf,
+    },
+    /// Collapses or expands an in-memory voice-note transcript.
+    ToggleVoiceTranscript {
+        chat: ChatId,
+        message: String,
+    },
     /// Opens the native OS Share Sheet for a downloaded file near `pos`.
     ShareFile {
         path: PathBuf,

@@ -42,6 +42,7 @@ pub mod macos_native;
 pub mod macos_photo;
 #[cfg(target_os = "macos")]
 pub mod macos_power;
+pub mod macos_speech;
 #[cfg(target_os = "macos")]
 pub mod macos_video;
 pub mod markup;
@@ -76,4 +77,5 @@ pub mod util;
 pub mod video;
 pub mod video_rate;
 pub mod voice;
+pub mod voice_transcript;
 pub mod wallpaper;

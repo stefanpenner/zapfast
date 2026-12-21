@@ -22,6 +22,8 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/zapfast"
 chmod 755 "$app/Contents/MacOS/zapfast"
 sed "s/__VERSION__/$numeric_version/g" "$here/Info.plist" > "$app/Contents/Info.plist"
+# Verify on-device speech recognition usage description is present for macOS TCC.
+grep -q NSSpeechRecognitionUsageDescription "$app/Contents/Info.plist"
 
 # Starting in the tray at login: a login item cannot pass --start-hidden, so
 # SMAppService registers this agent from the bundle instead.
