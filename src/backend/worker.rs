@@ -12726,9 +12726,20 @@ impl Worker {
             self.emit(Event::Avatar { id, full, path });
             return;
         }
+        // A forced revalidation triggered by opening a chat skips re-fetching
+        // when the on-disk copy is still within `AVATAR_REVALIDATE`, avoiding
+        // redundant network traffic and spurious cache evictions.
+        if force
+            && age.is_some_and(|age| age < crate::account::AVATAR_REVALIDATE)
+            && last_avatar(&path).is_some()
+        {
+            return;
+        }
         // An older picture shows at once, and through a lookup that fails:
-        // the initials are for people without one (#661).
-        if let Some(path) = last_avatar(&path) {
+        // the initials are for people without one (#661). Skip echoing the
+        // unchanged path on forced revalidations so the UI does not evict and
+        // flash an already-displayed avatar while checking for updates.
+        if !force && let Some(path) = last_avatar(&path) {
             self.emit(Event::Avatar {
                 id: id.clone(),
                 full,
@@ -12809,15 +12820,30 @@ impl Worker {
                     return if failed {
                         Err("lookup failed".to_owned())
                     } else {
-                        Ok(None)
+                        Ok(AvatarDownload::Removed)
                     };
                 };
-                download_avatar(picture.url, path).await.map(Some)
+                download_avatar(picture.url, path).await
             }
             .await;
             match fetched {
-                Ok(path) => {
-                    let _ = commands.send(Command::AvatarFetched { id, full, path });
+                Ok(AvatarDownload::Updated(path)) => {
+                    let _ = commands.send(Command::AvatarFetched {
+                        id,
+                        full,
+                        path: Some(path),
+                    });
+                }
+                Ok(AvatarDownload::Removed) => {
+                    let _ = commands.send(Command::AvatarFetched {
+                        id,
+                        full,
+                        path: None,
+                    });
+                }
+                Ok(AvatarDownload::Unchanged) => {
+                    // The cached avatar bytes are identical to the server's
+                    // copy: keep the existing GPU texture without flashing.
                 }
                 Err(error) => {
                     log::debug!("no picture for {id} yet: {error}");
@@ -15691,7 +15717,38 @@ fn avatar_lookup_due(age: Option<Duration>, force: bool) -> bool {
     force || age.is_none_or(|age| age >= AVATAR_FRESH)
 }
 
-async fn download_avatar(url: String, path: PathBuf) -> Result<PathBuf, String> {
+#[derive(Debug, PartialEq, Eq)]
+enum AvatarDownload {
+    Updated(PathBuf),
+    Unchanged,
+    Removed,
+}
+
+async fn write_avatar_if_changed(path: PathBuf, bytes: &[u8]) -> Result<AvatarDownload, String> {
+    if let Ok(existing) = tokio::fs::read(&path).await
+        && existing == bytes
+    {
+        let touch_path = path.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(file) = std::fs::File::options().write(true).open(&touch_path) {
+                let _ = file.set_modified(std::time::SystemTime::now());
+            }
+        })
+        .await;
+        return Ok(AvatarDownload::Unchanged);
+    }
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    tokio::fs::write(&path, bytes)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(AvatarDownload::Updated(path))
+}
+
+async fn download_avatar(url: String, path: PathBuf) -> Result<AvatarDownload, String> {
     let bytes = tokio::task::spawn_blocking(move || {
         crate::proxy::agent()
             .get(&url)
@@ -15701,15 +15758,7 @@ async fn download_avatar(url: String, path: PathBuf) -> Result<PathBuf, String> 
     })
     .await
     .map_err(|error| error.to_string())??;
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|error| error.to_string())?;
-    }
-    tokio::fs::write(&path, &bytes)
-        .await
-        .map_err(|error| error.to_string())?;
-    Ok(path)
+    write_avatar_if_changed(path, &bytes).await
 }
 
 /// Crops a picture file to a centred square and encodes it at the size
@@ -29296,6 +29345,57 @@ mod receipt_tests {
         // An empty file says there is no picture, old or not.
         std::fs::write(&path, b"").unwrap();
         assert_eq!(last_avatar(&path), None);
+    }
+
+    /// A forced revalidation when clicking a chat never echoes the unchanged
+    /// cached path back to the UI (which would evict and flash the avatar),
+    /// and skips unchanged bytes on disk after download.
+    #[tokio::test]
+    async fn forced_avatar_revalidation_does_not_echo_or_rewrite_unchanged_file() {
+        let (mut worker, events, _, _) = worker();
+        let path = worker.avatar_file(PEER, false);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"same-avatar-bytes").unwrap();
+
+        // Within AVATAR_REVALIDATE: forced lookup skips both echo and network queue.
+        worker.fetch_avatar(PEER.to_owned(), false, true);
+        assert!(events.try_recv().is_err());
+        assert!(
+            !worker
+                .pending_avatars
+                .contains_key(&(PEER.to_owned(), false))
+        );
+
+        // Older than AVATAR_REVALIDATE: queues network check without echoing
+        // the existing path back to the UI.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60 * 60))
+            .unwrap();
+        worker.fetch_avatar(PEER.to_owned(), false, true);
+        assert!(events.try_recv().is_err());
+        assert!(
+            worker
+                .pending_avatars
+                .contains_key(&(PEER.to_owned(), false))
+        );
+
+        // Identical downloaded bytes report Unchanged; new bytes report Updated.
+        assert_eq!(
+            write_avatar_if_changed(path.clone(), b"same-avatar-bytes")
+                .await
+                .unwrap(),
+            AvatarDownload::Unchanged
+        );
+        assert_eq!(
+            write_avatar_if_changed(path.clone(), b"new-avatar-bytes")
+                .await
+                .unwrap(),
+            AvatarDownload::Updated(path.clone())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"new-avatar-bytes");
     }
 
     /// View-once messages are archived without their raw protobuf (#563).

@@ -407,22 +407,43 @@ pub fn paint_avatar(
         let image = scaled_image(ui, picture, Vec2::splat(size))
             .fit_to_exact_size(Vec2::splat(size))
             .corner_radius(size / 2.0);
+        let paint_ready = |image: egui::Image<'_>| {
+            image.paint_at(ui, rect);
+            let ring = if palette.dark {
+                Color32::from_white_alpha(24)
+            } else {
+                Color32::from_black_alpha(18)
+            };
+            ui.painter().circle_stroke(
+                rect.center(),
+                (size - 0.5).max(0.0) / 2.0,
+                Stroke::new(0.5, ring),
+            );
+        };
         match image.load_for_size(ui.ctx(), Vec2::splat(size)) {
             Ok(egui::load::TexturePoll::Ready { .. }) => {
-                image.paint_at(ui, rect);
-                let ring = if palette.dark {
-                    Color32::from_white_alpha(24)
-                } else {
-                    Color32::from_black_alpha(18)
-                };
-                ui.painter().circle_stroke(
-                    rect.center(),
-                    (size - 0.5).max(0.0) / 2.0,
-                    Stroke::new(0.5, ring),
-                );
+                paint_ready(image);
                 painted = true;
             }
-            Ok(egui::load::TexturePoll::Pending { .. }) => {}
+            Ok(egui::load::TexturePoll::Pending { .. }) => {
+                // Hold any already-resident scaled copy of the same avatar
+                // while this size bucket decodes so avatars never flash back
+                // to initials when opening a chat or rendering sender icons.
+                let file_uri = crate::util::image_uri(picture);
+                if let Some(fallback_uri) = crate::image_cache::resident_scaled(ui.ctx(), &file_uri)
+                {
+                    let fallback = egui::Image::new(fallback_uri.clone())
+                        .fit_to_exact_size(Vec2::splat(size))
+                        .corner_radius(size / 2.0);
+                    if let Ok(egui::load::TexturePoll::Ready { .. }) =
+                        fallback.load_for_size(ui.ctx(), Vec2::splat(size))
+                    {
+                        crate::image_cache::touch(ui.ctx(), &fallback_uri);
+                        paint_ready(fallback);
+                        painted = true;
+                    }
+                }
+            }
             // The file may be gone from the cache folder: wake once the app
             // next checks pictures against the disk, so it fetches it again.
             // A file that is there but unreadable has nothing to wait for.

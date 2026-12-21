@@ -121,17 +121,27 @@ impl Worker {
                         .map_err(|error| error.to_string())?,
                 };
                 match picture.path(full) {
-                    Some(direct_path) => download_avatar(picture_url(direct_path), path)
-                        .await
-                        .map(Some),
-                    None => Ok(None),
+                    Some(direct_path) => download_avatar(picture_url(direct_path), path).await,
+                    None => Ok(super::AvatarDownload::Removed),
                 }
             }
             .await;
             match fetched {
-                Ok(path) => {
-                    let _ = commands.send(Command::AvatarFetched { id, full, path });
+                Ok(super::AvatarDownload::Updated(path)) => {
+                    let _ = commands.send(Command::AvatarFetched {
+                        id,
+                        full,
+                        path: Some(path),
+                    });
                 }
+                Ok(super::AvatarDownload::Removed) => {
+                    let _ = commands.send(Command::AvatarFetched {
+                        id,
+                        full,
+                        path: None,
+                    });
+                }
+                Ok(super::AvatarDownload::Unchanged) => {}
                 Err(error) => {
                     log::debug!("no channel picture yet: {error}");
                     let _ = commands.send(Command::AvatarFailed {
