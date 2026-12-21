@@ -33,13 +33,36 @@ fn download_notice(locale: crate::i18n::Locale, error: String) -> String {
     }
 }
 
-/// Initial and incremental message-page size.
+/// Initial message-page size.
 pub const PAGE: usize = 60;
+/// Incremental older-history page size read from the local archive.
+pub const OLDER_PAGE: usize = PAGE * 2;
 /// Distance from either end of `viewer_media` at which stepping triggers
 /// loading the next archive page.
 const VIEWER_PAGE_THRESHOLD: usize = 20;
-/// Minimum delay between phone history requests.
+/// Brief debounce after the phone delivers a history page, so continuous
+/// scrolling pulls consecutive pages without stalling.
+const PHONE_DELIVERY_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Starting backoff after an empty or timed-out phone history response.
 const PHONE_COOLDOWN: Duration = Duration::from_secs(6);
+/// Maximum backoff between empty or timed-out phone history requests.
+const PHONE_COOLDOWN_MAX: Duration = Duration::from_secs(600);
+
+/// Wait required after a phone history answer before asking the phone again.
+///
+/// A response that delivered messages (`misses == 0`) uses a short debounce so
+/// scrolling back through phone history stays continuous; empty or timed-out
+/// responses (`misses > 0`) back off exponentially (6 s, 12 s, 24 s, …, 600 s).
+pub(crate) fn phone_cooldown(misses: u32) -> Duration {
+    if misses == 0 {
+        PHONE_DELIVERY_DEBOUNCE
+    } else {
+        let shift = misses.saturating_sub(1).min(16);
+        PHONE_COOLDOWN
+            .saturating_mul(1u32 << shift)
+            .min(PHONE_COOLDOWN_MAX)
+    }
+}
 /// WhatsApp message-edit window.
 pub const EDIT_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// WhatsApp revoke-for-everyone window.
@@ -5790,7 +5813,7 @@ impl App {
                 if delivered {
                     conversation.phone_misses = 0;
                 } else {
-                    conversation.phone_misses = (conversation.phone_misses + 1).min(7);
+                    conversation.phone_misses = (conversation.phone_misses + 1).min(8);
                 }
                 conversation.phone_delivered = false;
                 // Page the archive again after phone history arrives.
@@ -7274,8 +7297,7 @@ impl App {
                 if conversation.phone_exhausted || conversation.fetching_phone {
                     return false;
                 }
-                let cooldown = (PHONE_COOLDOWN * 2u32.pow(conversation.phone_misses))
-                    .min(Duration::from_secs(600));
+                let cooldown = phone_cooldown(conversation.phone_misses);
                 conversation
                     .phone_answered
                     .is_none_or(|answered| answered.elapsed() >= cooldown)
@@ -7663,8 +7685,7 @@ impl App {
         if !matches!(account.link, LinkStatus::Connected) {
             return;
         }
-        let cooldown =
-            (PHONE_COOLDOWN * 2u32.pow(conversation.phone_misses)).min(Duration::from_secs(600));
+        let cooldown = phone_cooldown(conversation.phone_misses);
         if conversation
             .phone_answered
             .is_some_and(|answered| answered.elapsed() < cooldown)
@@ -18867,6 +18888,117 @@ mod tests {
         assert!(conversation.phone_exhausted);
         assert!(!conversation.complete);
         assert!(!conversation.fetching_phone);
+    }
+
+    #[test]
+    fn phone_cooldown_uses_short_debounce_after_delivery_and_backs_off_after_misses() {
+        assert_eq!(super::phone_cooldown(0), Duration::from_millis(300));
+        assert_eq!(super::phone_cooldown(1), Duration::from_secs(6));
+        assert_eq!(super::phone_cooldown(2), Duration::from_secs(12));
+        assert_eq!(super::phone_cooldown(3), Duration::from_secs(24));
+        assert_eq!(super::phone_cooldown(7), Duration::from_secs(384));
+        assert_eq!(super::phone_cooldown(8), Duration::from_secs(600));
+        assert_eq!(super::phone_cooldown(u32::MAX), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn fetch_older_debounces_successful_pages_briefly_and_backs_off_misses() {
+        let mut app = app();
+        let (backend, mut commands, events) = Backend::recording_with_events();
+        app.backend = backend;
+        app.link = LinkStatus::Connected;
+        let chat = "4915700000099@s.whatsapp.net";
+        let conversation = app.conversations.entry(chat.into()).or_default();
+        conversation.merge(vec![message(chat, "m10", 1000)], false);
+        conversation.complete = true;
+        let mut count_fetches = || {
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .filter(|command| matches!(command, Command::FetchOlder { .. }))
+                .count()
+        };
+
+        // First request goes out immediately.
+        app.fetch_older(chat, true);
+        assert_eq!(count_fetches(), 1);
+
+        // Phone delivers a page of messages, then signals more remain.
+        events
+            .send(Event::Messages {
+                chat: chat.into(),
+                messages: vec![message(chat, "m9", 900)],
+                older: true,
+                complete: true,
+            })
+            .unwrap();
+        events
+            .send(Event::OlderFetched {
+                chat: chat.into(),
+                more: true,
+                silent: false,
+            })
+            .unwrap();
+        app.handle_events();
+        let conversation = app.conversations.get_mut(chat).unwrap();
+        conversation.complete = true;
+        assert_eq!(conversation.phone_misses, 0);
+
+        // Inside the 300 ms delivery debounce, a second pull waits.
+        app.fetch_older(chat, true);
+        assert_eq!(count_fetches(), 0, "briefly debounced right after delivery");
+
+        // After 350 ms (nowhere near 6 s), continuous scrolling pulls the next page.
+        app.conversations.get_mut(chat).unwrap().phone_answered =
+            Some(Instant::now() - Duration::from_millis(350));
+        app.fetch_older(chat, true);
+        assert_eq!(count_fetches(), 1, "next page allowed after 300 ms");
+
+        // An empty response increments misses to 1 (6 s backoff).
+        events
+            .send(Event::OlderFetched {
+                chat: chat.into(),
+                more: true,
+                silent: false,
+            })
+            .unwrap();
+        app.handle_events();
+        let conversation = app.conversations.get_mut(chat).unwrap();
+        conversation.complete = true;
+        assert_eq!(conversation.phone_misses, 1);
+
+        conversation.phone_answered = Some(Instant::now() - Duration::from_secs(5));
+        app.fetch_older(chat, true);
+        assert_eq!(count_fetches(), 0, "still backed off at 5 s after 1 miss");
+
+        app.conversations.get_mut(chat).unwrap().phone_answered =
+            Some(Instant::now() - Duration::from_millis(6100));
+        app.fetch_older(chat, true);
+        assert_eq!(count_fetches(), 1, "retried after 6 s backoff");
+
+        // A second empty response increments misses to 2 (12 s backoff).
+        events
+            .send(Event::OlderFetched {
+                chat: chat.into(),
+                more: true,
+                silent: false,
+            })
+            .unwrap();
+        app.handle_events();
+        let conversation = app.conversations.get_mut(chat).unwrap();
+        conversation.complete = true;
+        assert_eq!(conversation.phone_misses, 2);
+
+        conversation.phone_answered = Some(Instant::now() - Duration::from_secs(11));
+        app.fetch_older(chat, true);
+        assert_eq!(
+            count_fetches(),
+            0,
+            "still backed off at 11 s after 2 misses"
+        );
+
+        app.conversations.get_mut(chat).unwrap().phone_answered =
+            Some(Instant::now() - Duration::from_millis(12100));
+        app.fetch_older(chat, true);
+        assert_eq!(count_fetches(), 1, "retried after 12 s backoff");
     }
 
     #[test]
