@@ -3583,11 +3583,15 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     // follows, so what the reader looks at stays put while rows scrolled past
     // are measured for the first time.
     let mut grew_above = 0.0;
-    // The first row's top this frame, and the row named by `keep_place`, kept
-    // so older history inserted above the reader can be compensated exactly.
+    // Content-space positions recorded this pass so older history inserted
+    // above the reader is compensated pixel-for-pixel while preserving any
+    // wheel or trackpad scroll delta from the same frame.
     let mut first_row_top: Option<(String, f32)> = None;
-    let mut keep_top = None;
-    let mut keep_drawn_top = None;
+    let mut first_row_bubble_y: Option<f32> = None;
+    let mut visible_anchor: Option<(String, f32, Option<f32>)> = None;
+    let mut prev_first_content_y: Option<f32> = None;
+    let mut anchor_row_content_y: Option<f32> = None;
+    let mut anchor_bubble_content_y: Option<f32> = None;
     // Whether this pass put the reader back on the row older history pushed
     // down, so the stale offset below must not ask for the next page again.
     let mut held_place = false;
@@ -3598,19 +3602,13 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     // to land on the same id.
     let scroll_id = ui.make_persistent_id(egui::IdSalt::new(("messages", &chat.id)));
     let scroll_state = egui::scroll_area::State::load(ui.ctx(), scroll_id);
-    // Where the list's first row was drawn last frame, before any older page
-    // this frame put new rows above it.
-    let first_top_id = scroll_id.with("first-row-top");
-    let first_top = ui
+    // Snapshot of the leading and first-visible rows from the previous pass
+    // (in content coordinates), so older pages landing above keep the reader's
+    // visible row locked in place even when prepended 1.5 viewports off-screen.
+    let place_id = scroll_id.with("place-snapshot");
+    let prev_place = ui
         .ctx()
-        .data(|data| data.get_temp::<(String, f32)>(first_top_id));
-    // Where the row the reader is looking at was drawn last frame. A bubble
-    // is the steadier reference: a day chip above it may come or go with the
-    // page.
-    let keep_before = keep_place.as_ref().and_then(|id| {
-        ui.ctx()
-            .data(|data| data.get_temp::<egui::Rect>(bubble_id(&chat.id, id).with("rect")))
-    });
+        .data(|data| data.get_temp::<PlaceSnapshot>(place_id));
     // The list has not been shown before: it starts at the top.
     let first_show = scroll_state.is_none();
     let offset = scroll_state.map_or(0.0, |state| state.clamped_offset().y);
@@ -3715,10 +3713,11 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
             // Scroll while selecting near an edge. `scroll_with_delta` also
             // releases stick-to-bottom; setting the offset directly does not.
             let viewport = ui.clip_rect();
+            let content_top = ui.max_rect().top();
             ui.ctx().data_mut(|data| {
                 data.insert_temp(
                     text_selection_id.with("painted-offset"),
-                    (viewport.top() - ui.max_rect().top()).max(0.0),
+                    (viewport.top() - content_top).max(0.0),
                 );
             });
             *app.selection_view.lock().unwrap_or_else(|p| p.into_inner()) = Some(viewport);
@@ -3851,12 +3850,37 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                         };
                         let row_is_anchor = view.anchor.is_some_and(row_contains);
                         let before = ui.cursor().top();
-                        if previous.is_none() {
-                            first_row_top = Some((message.id.clone(), before));
+                        let row_content_y = before - content_top;
+                        let is_first_row = previous.is_none();
+                        if is_first_row {
+                            first_row_top = Some((message.id.clone(), row_content_y));
                         }
-                        if keep_place.as_deref() == Some(message.id.as_str()) {
-                            keep_top = Some(before);
+                        if prev_place
+                            .as_ref()
+                            .is_some_and(|prev| prev.first_id == message.id)
+                        {
+                            prev_first_content_y = Some(row_content_y);
                         }
+                        if prev_place
+                            .as_ref()
+                            .is_some_and(|prev| prev.anchor_id == message.id)
+                        {
+                            anchor_row_content_y = Some(row_content_y);
+                        }
+                        // When older history prepends above the previously-first
+                        // row while the reader was looking directly at it, lay
+                        // that single row out (hidden if off-screen) so its
+                        // post-prepend bubble top accounts for a day chip that
+                        // may have disappeared on the same calendar day.
+                        let prepending_now = prev_place.as_ref().is_some_and(|prev| {
+                            first_row_top
+                                .as_ref()
+                                .is_some_and(|(first_id, _)| first_id != &prev.first_id)
+                        });
+                        let row_is_place_anchor = prepending_now
+                            && prev_place.as_ref().is_some_and(|prev| {
+                                prev.anchor_id == prev.first_id && message.id == prev.anchor_id
+                            });
                         let new_day = message_index == 0
                             || scroll_index.day_keys[message_index - 1]
                                 != scroll_index.day_keys[message_index];
@@ -3903,7 +3927,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                                         before <= viewport.bottom() + margin
                                     })
                         });
-                        if !lay_out_all && !near && !selected {
+                        if !lay_out_all && !near && !selected && !row_is_place_anchor {
                             // The body rect of a row that just left the
                             // layout marks where it last was, not where it is.
                             if known
@@ -4125,14 +4149,23 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                                         &mut actions,
                                     )
                                 };
-                                if keep_place.as_deref() == Some(message.id.as_str())
-                                    && let Some(rect) = ui.ctx().data(|data| {
+                                let drawn_bubble_y = ui
+                                    .ctx()
+                                    .data(|data| {
                                         data.get_temp::<egui::Rect>(
                                             bubble_id(&chat.id, &message.id).with("rect"),
                                         )
                                     })
+                                    .map(|rect| rect.top() - content_top);
+                                if prev_place
+                                    .as_ref()
+                                    .is_some_and(|prev| prev.anchor_id == message.id)
+                                    && let Some(y) = drawn_bubble_y
                                 {
-                                    keep_drawn_top = Some(rect.top());
+                                    anchor_bubble_content_y = Some(y);
+                                }
+                                if is_first_row {
+                                    first_row_bubble_y = drawn_bubble_y;
                                 }
                                 if let Some((slot, top)) = flash {
                                     if row_is_anchor && response.is_some() {
@@ -4555,6 +4588,20 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                         {
                             visible_day = Some((message.timestamp, day_separator_top));
                         }
+                        if visible_anchor.is_none()
+                            && before + measured > viewport.top()
+                            && before < viewport.bottom()
+                        {
+                            let bubble_y = ui
+                                .ctx()
+                                .data(|data| {
+                                    data.get_temp::<egui::Rect>(
+                                        bubble_id(&chat.id, &message.id).with("rect"),
+                                    )
+                                })
+                                .map(|rect| rect.top() - content_top);
+                            visible_anchor = Some((message.id.clone(), row_content_y, bubble_y));
+                        }
                         if before + height <= viewport.top() {
                             grew_above += measured - height;
                         }
@@ -4729,35 +4776,31 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     let fetching_explicit = conversation.phone_explicit;
     let exhausted = conversation.phone_exhausted;
     // Older history that landed above the transcript keeps the reader's
-    // place: the page pushed the message they were reading down, so the
-    // offset follows it by the same height. Its bubble is the reference, so
-    // the day chip above it may come or go with the page without moving it;
-    // a row skipped far from the view falls back to its row top, which its
-    // space still places.
+    // place: the page pushed the visible anchor row down in content
+    // coordinates, so the offset follows it by that exact delta while
+    // preserving any wheel or trackpad scroll delta from this frame.
+    let prepended = prev_place.as_ref().is_some_and(|prev| {
+        prev_first_content_y.is_some()
+            && first_row_top
+                .as_ref()
+                .is_some_and(|(first_id, _)| first_id != &prev.first_id)
+    });
     if app.scroll_anchor.is_some() {
         // A jump of the reader's own wins over holding the previous place.
         conversation.keep_place = None;
-    } else if let Some(id) = &keep_place {
-        // The page landed once something came before the row that was first
-        // last frame: a still-waiting request leaves it first.
-        let landed = first_top
-            .as_ref()
-            .is_some_and(|(first_id, _)| first_id == id)
-            && first_row_top
-                .as_ref()
-                .is_some_and(|(first_id, _)| first_id != id);
-        if landed {
-            if let (Some(before), Some(now)) = (keep_before, keep_drawn_top) {
-                grew_above = now - before.top();
-            } else if let (Some((_, was)), Some(now)) = (&first_top, keep_top) {
-                grew_above = now - was;
-            }
-            held_place = grew_above.abs() >= 0.5;
-            conversation.keep_place = None;
-        } else if complete && !awaiting_older {
-            // At the very start of the history there is nothing left to hold.
-            conversation.keep_place = None;
+    } else if prepended && let Some(prev) = &prev_place {
+        if let (Some(was), Some(now)) = (prev.bubble_content_y, anchor_bubble_content_y) {
+            grew_above = now - was;
+        } else if let Some(now) = anchor_row_content_y {
+            grew_above = now - prev.row_content_y;
+        } else if let Some(now) = prev_first_content_y {
+            grew_above = now - prev.first_row_content_y;
         }
+        held_place = true;
+        conversation.keep_place = None;
+    } else if keep_place.is_some() && complete && !awaiting_older {
+        // At the very start of the history there is nothing left to hold.
+        conversation.keep_place = None;
     }
     conversation.rows = rows;
     conversation.scroll_index = Some(scroll_index);
@@ -4781,21 +4824,35 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         ui.ctx()
             .request_discard("transcript rows above the viewport changed height");
     }
-    // Where the first row drew this frame, for the frame older history lands
-    // in: the row the reader was looking at is the one to hold in place.
-    ui.ctx().data_mut(|data| match first_row_top {
-        Some((id, top)) => {
-            data.insert_temp(first_top_id, (id, top));
+    // Snapshot the leading and first-visible rows in content coordinates for
+    // the next pass/frame, so older history landing above compensates cleanly
+    // without double-applying on a discarded redo pass.
+    let next_place = first_row_top.map(|(first_id, first_row_content_y)| {
+        let (anchor_id, row_content_y, bubble_content_y) = visible_anchor
+            .unwrap_or_else(|| (first_id.clone(), first_row_content_y, first_row_bubble_y));
+        PlaceSnapshot {
+            first_id,
+            first_row_content_y,
+            anchor_id,
+            row_content_y,
+            bubble_content_y,
+        }
+    });
+    ui.ctx().data_mut(|data| match next_place {
+        Some(snapshot) => {
+            data.insert_temp(place_id, snapshot);
         }
         None => {
-            data.remove::<(String, f32)>(first_top_id);
+            data.remove::<PlaceSnapshot>(place_id);
         }
     });
     // A jump to the end moves the offset only after the rows were painted at
     // the old one. On a chat's first showing that is the top of its first
     // page, which would flash for a frame before the end; redo the pass at
     // the end instead.
-    if first_show && pinned && !redo && (output.state.clamped_offset().y - offset).abs() >= 0.5 {
+    let settling_first_show =
+        first_show && pinned && !redo && (output.state.clamped_offset().y - offset).abs() >= 0.5;
+    if settling_first_show {
         ui.ctx().request_discard("scrolled to the end");
     }
     // The reader moved the view this frame, as opposed to the program placing
@@ -4899,20 +4956,44 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         ui.ctx()
             .request_discard("lay out the current message far from the view");
     }
-    // At the top, load more from the archive and then the phone. Short chats
-    // request more immediately.
-    let fits = output.content_size.y <= output.inner_rect.height() + 1.0;
-    let near_top = output.state.clamped_offset().y < 80.0;
+    // Proactively prefetch older history from the local SQLite archive well
+    // before the reader reaches the top (1.5 viewports ahead) so trackpad
+    // momentum never hits a ceiling, and prefetch from the phone 0.75
+    // viewports ahead once the reader is actively scrolling up. Short chats
+    // and unread-divider-placed chats still request automatically (`explicit
+    // = false`) without falsely blaming a silent phone (#1375).
+    let viewport_h = output.inner_rect.height();
+    let scroll_y = output.state.clamped_offset().y;
+    let fits = output.content_size.y <= viewport_h + 1.0;
+    let near_top = scroll_y < 80.0;
+    let near_archive_edge = scroll_y < (viewport_h * 1.5).max(800.0);
+    let near_phone_edge = scroll_y < (viewport_h * 0.75).max(360.0);
     // Only a transcript the reader scrolled up through is their ask; a short
     // chat, one still on its way to the end, or one the unread divider left
     // near its top (#1375) is not.
-    let explicit = near_top && !fits && !scroll_to_bottom && reader_moved;
-    // A reader reaching the top while an automatic request waits claims it.
+    let explicit = near_phone_edge && !fits && !scroll_to_bottom && reader_moved;
+    // A reader scrolling up while an automatic request waits claims it.
     let claim = fetching && explicit && !fetching_explicit;
-    if !held_place
-        && (near_top || fits)
-        && ((!complete && !loading) || (complete && (!fetching || claim) && !exhausted))
-    {
+    let want_archive = !complete && !loading && (near_archive_edge || fits);
+    let want_phone = complete
+        && (!fetching || claim)
+        && !exhausted
+        && (fits || near_top || (near_phone_edge && reader_moved && !scroll_to_bottom));
+    if !held_place && !settling_first_show && (want_archive || want_phone) {
+        // If we are inside the brief 300 ms delivery debounce after a
+        // successful phone page, wake the UI right when it expires so
+        // continuous history loading never stalls waiting for input.
+        if want_phone
+            && !fetching
+            && let Some(conversation) = app.conversations.get(&chat.id)
+            && conversation.phone_misses == 0
+            && let Some(answered) = conversation.phone_answered
+        {
+            let cooldown = crate::app::phone_cooldown(0);
+            if let Some(remaining) = cooldown.checked_sub(answered.elapsed()) {
+                ui.ctx().request_repaint_after(remaining);
+            }
+        }
         actions.push(Action::LoadOlder {
             chat: chat.id.clone(),
             explicit,
@@ -5082,6 +5163,24 @@ fn floating_circle(ui: &egui::Ui, palette: &Palette, rect: Rect, hovered: bool) 
     );
 }
 
+/// Snapshot of the transcript's leading and first-visible rows from the
+/// previous pass, stored in content coordinates (relative to the scroll area's
+/// content top) so prepending older messages preserves both the visible row's
+/// exact pixel position and any wheel/trackpad scroll delta on the same frame.
+#[derive(Clone, Debug)]
+struct PlaceSnapshot {
+    first_id: String,
+    first_row_content_y: f32,
+    anchor_id: String,
+    row_content_y: f32,
+    bubble_content_y: Option<f32>,
+}
+
+/// Fixed compact height reserved at the top of a non-empty transcript while
+/// older messages may still load from the local archive or phone, preventing
+/// layout bounce as individual pages start and finish.
+const TOP_HISTORY_SLOT: f32 = 24.0;
+
 /// Loading state above the oldest visible message.
 fn top_of_history(
     ui: &mut egui::Ui,
@@ -5091,44 +5190,56 @@ fn top_of_history(
     _chat: &Chat,
     _actions: &mut [Action],
 ) {
-    ui.vertical_centered(|ui| {
-        if !conversation.complete {
-            if conversation.loading_older {
-                theme::spinner(ui, 18.0, palette.accent);
-            } else {
-                ui.add_space(18.0);
-            }
-        } else if conversation.fetching_phone {
-            ui.horizontal(|ui| {
-                let width = 260.0;
-                ui.add_space((ui.available_width() - width).max(0.0) / 2.0);
-                theme::spinner(ui, 16.0, palette.accent);
-                theme::text(
-                    ui,
-                    crate::i18n::gettext(locale, "Loading older messages from your phone…"),
-                    theme::regular(12.5),
-                    palette.secondary,
-                );
-            });
-        } else if conversation.messages.is_empty() {
+    if conversation.messages.is_empty() && conversation.complete {
+        ui.vertical_centered(|ui| {
             ui.add_space(24.0);
-            if conversation.fetching_phone {
-                widgets::chip(
-                    ui,
-                    palette,
-                    &crate::i18n::gettext(locale, "Loading messages from your phone…"),
-                );
+            let label = if conversation.fetching_phone {
+                crate::i18n::gettext(locale, "Loading messages from your phone…")
             } else {
-                widgets::chip(
-                    ui,
-                    palette,
-                    &crate::i18n::gettext(locale, "No messages here yet"),
-                );
-            }
-        } else {
-            ui.add_space(6.0);
+                crate::i18n::gettext(locale, "No messages here yet")
+            };
+            widgets::chip(ui, palette, &label);
+        });
+        return;
+    }
+    if conversation.complete && conversation.phone_exhausted {
+        ui.add_space(6.0);
+        return;
+    }
+    let width = ui.available_width();
+    let (slot, _) = ui.allocate_exact_size(vec2(width, TOP_HISTORY_SLOT), Sense::hover());
+    if !ui.is_rect_visible(slot) {
+        return;
+    }
+    if !conversation.complete {
+        if conversation.loading_older {
+            theme::paint_spinner(ui, slot, 16.0, palette.accent);
         }
-    });
+    } else if conversation.fetching_phone {
+        let label = crate::i18n::gettext(locale, "Loading older messages from your phone…");
+        let galley = ui.painter().layout_no_wrap(
+            label.into_owned(),
+            theme::regular(12.5),
+            palette.secondary,
+        );
+        let spinner_size = 14.0;
+        let gap = 7.0;
+        let total = spinner_size + gap + galley.size().x;
+        let left = (slot.center().x - total * 0.5).max(slot.left());
+        let spinner_rect = Rect::from_center_size(
+            pos2(left + spinner_size * 0.5, slot.center().y),
+            Vec2::splat(spinner_size),
+        );
+        theme::paint_spinner(ui, spinner_rect, spinner_size, palette.secondary);
+        ui.painter().galley(
+            pos2(
+                spinner_rect.right() + gap,
+                slot.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            palette.secondary,
+        );
+    }
 }
 
 /// Live chat activity with stacked avatars, typing dots, and a recording icon.
@@ -16788,6 +16899,437 @@ mod reaction_tests {
         app.actions.push(Action::OpenChat(other));
         app.background_frame(&ctx);
         assert!(app.unread_divider.is_none());
+    }
+
+    fn make_text_messages(
+        chat_id: &str,
+        prefix: &str,
+        count: usize,
+        start_ts: i64,
+        step_secs: i64,
+    ) -> Vec<Message> {
+        (0..count)
+            .map(|i| Message {
+                id: format!("{prefix}-{i:04}"),
+                chat: chat_id.into(),
+                sender: chat_id.into(),
+                sender_name: Some("Alice".into()),
+                from_me: i % 2 == 1,
+                timestamp: start_ts + i as i64 * step_secs,
+                content: Content::text(format!("History message {prefix} #{i} with enough text")),
+                status: Delivery::None,
+                delivered_at: None,
+                read_at: None,
+                quoted: None,
+                reactions: Vec::new(),
+                edited: false,
+                mentions: Vec::new(),
+                forwarded: false,
+                thumbnail: None,
+                history_order: None,
+            })
+            .collect()
+    }
+
+    fn run_transcript_frame(
+        ctx: &egui::Context,
+        app: &mut App,
+        chat: &Chat,
+        size: Vec2,
+        events: Vec<egui::Event>,
+    ) {
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)),
+            events,
+            ..Default::default()
+        };
+        if raw
+            .events
+            .iter()
+            .any(|event| matches!(event, egui::Event::MouseWheel { .. }))
+        {
+            raw.events.insert(
+                0,
+                egui::Event::PointerMoved(pos2(size.x * 0.5, size.y * 0.5)),
+            );
+        }
+        let mut output = ctx.run_ui(raw, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                messages(app, ui, chat, 0.0);
+            });
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn proactive_archive_prefetch_triggers_ahead_of_top_and_keeps_visible_row_locked_mid_scroll() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, events) = App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        let chat_id = "scroll-archive@s.whatsapp.net";
+        let chat = Chat::new(chat_id.into(), "Alice".into());
+        let initial = make_text_messages(chat_id, "p2", 120, 1_700_200_000, 60);
+        app.conversations.insert(
+            chat_id.into(),
+            Conversation {
+                messages: initial.into(),
+                complete: false,
+                requested: true,
+                ..Default::default()
+            },
+        );
+        app.open_chat = Some(chat_id.into());
+        app.scroll_to_bottom = true;
+
+        let ctx = egui::Context::default();
+        let size = vec2(600.0, 400.0);
+        for _ in 0..3 {
+            run_transcript_frame(&ctx, &mut app, &chat, size, Vec::new());
+            app.actions.clear();
+        }
+        let (initial_offset, viewport_h) = ctx
+            .data(|data| data.get_temp::<(f32, f32)>(scroll_metrics_id(&chat.id)))
+            .expect("scroll metrics");
+        assert!(
+            initial_offset > (viewport_h * 1.5).max(800.0),
+            "starts well below the archive prefetch edge: {initial_offset}"
+        );
+
+        // Scroll upward in smooth trackpad steps until proactive archive
+        // prefetch fires well BEFORE hitting y = 0.
+        let mut triggered_at = None;
+        for step in 0..120 {
+            let phase = if step == 0 {
+                egui::TouchPhase::Start
+            } else {
+                egui::TouchPhase::Move
+            };
+            run_transcript_frame(
+                &ctx,
+                &mut app,
+                &chat,
+                size,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, 96.0),
+                    phase,
+                    modifiers: egui::Modifiers::NONE,
+                    source: egui::MouseWheelSource::Trackpad,
+                }],
+            );
+            let asked = app
+                .actions
+                .iter()
+                .any(|action| matches!(action, Action::LoadOlder { .. }));
+            app.actions.clear();
+            let (offset, _) = ctx
+                .data(|data| data.get_temp::<(f32, f32)>(scroll_metrics_id(&chat.id)))
+                .unwrap();
+            if asked {
+                triggered_at = Some(offset);
+                break;
+            }
+        }
+        let trigger_offset = triggered_at.expect("proactive archive prefetch fired");
+        assert!(
+            trigger_offset > 400.0,
+            "prefetch fired well before hitting the top ceiling: {trigger_offset}"
+        );
+        // Let the painted offset reflect the last applied wheel delta (no
+        // pending wheel event on this frame) before measuring the anchor row.
+        run_transcript_frame(&ctx, &mut app, &chat, size, Vec::new());
+        app.actions.clear();
+
+        // Find the first visible message currently on screen and its exact bubble top.
+        let (visible_id, before_top) = app.conversations[chat_id]
+            .messages
+            .iter()
+            .find_map(|msg| {
+                let rect = ctx.data(|data| {
+                    data.get_temp::<Rect>(bubble_id(&chat.id, &msg.id).with("rect"))
+                })?;
+                (rect.bottom() > 10.0 && rect.top() < size.y - 10.0)
+                    .then(|| (msg.id.clone(), rect.top()))
+            })
+            .expect("a visible message on screen");
+
+        // Simultaneously prepend 120 older messages AND continue scrolling up
+        // by 48 points on the very same frame (mid-flick trackpad momentum).
+        let older = make_text_messages(chat_id, "p1", crate::app::OLDER_PAGE, 1_700_100_000, 60);
+        events
+            .send(crate::backend::Event::Messages {
+                chat: chat_id.into(),
+                messages: older,
+                older: true,
+                complete: false,
+            })
+            .unwrap();
+        app.background_frame(&ctx);
+        let wheel_step = 48.0;
+        run_transcript_frame(
+            &ctx,
+            &mut app,
+            &chat,
+            size,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0.0, wheel_step),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+                source: egui::MouseWheelSource::Trackpad,
+            }],
+        );
+        let after_top = ctx
+            .data(|data| data.get_temp::<Rect>(bubble_id(&chat.id, &visible_id).with("rect")))
+            .expect("visible anchor stays on screen after 120-row prepend")
+            .top();
+        let (after_offset, _) = ctx
+            .data(|data| data.get_temp::<(f32, f32)>(scroll_metrics_id(&chat.id)))
+            .unwrap();
+        assert!(
+            ((after_top - before_top) - wheel_step).abs() < 1.0,
+            "visible row jumped instead of gliding by +{wheel_step}: before={before_top}, after={after_top}"
+        );
+        assert!(
+            after_offset > trigger_offset + 2000.0,
+            "scroll offset compensated for 120 prepended rows ({trigger_offset} -> {after_offset})"
+        );
+        assert!(
+            !app.actions
+                .iter()
+                .any(|action| matches!(action, Action::LoadOlder { .. })),
+            "prepend pass does not spuriously double-request older history"
+        );
+
+        // Next frame (when newly prepended rows within the virtualization
+        // margin above the viewport are measured for the first time): the
+        // visible anchor must STILL stay pixel-locked with zero jump.
+        run_transcript_frame(&ctx, &mut app, &chat, size, Vec::new());
+        let settled_top = ctx
+            .data(|data| data.get_temp::<Rect>(bubble_id(&chat.id, &visible_id).with("rect")))
+            .expect("visible anchor stays on screen after post-prepend measurement")
+            .top();
+        assert!(
+            (settled_top - after_top).abs() < 1.0,
+            "post-prepend measurement shifted visible row: after={after_top}, settled={settled_top}"
+        );
+    }
+
+    #[test]
+    fn proactive_phone_prefetch_triggers_ahead_of_top_when_reader_scrolled() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        let chat_id = "scroll-phone@s.whatsapp.net";
+        let chat = Chat::new(chat_id.into(), "Bob".into());
+        let rows = make_text_messages(chat_id, "ph", 60, 1_700_000_000, 60);
+        app.conversations.insert(
+            chat_id.into(),
+            Conversation {
+                messages: rows.into(),
+                complete: true,
+                requested: true,
+                phone_exhausted: false,
+                ..Default::default()
+            },
+        );
+        app.open_chat = Some(chat_id.into());
+        app.scroll_to_bottom = true;
+
+        let ctx = egui::Context::default();
+        let size = vec2(600.0, 600.0);
+        for _ in 0..3 {
+            run_transcript_frame(&ctx, &mut app, &chat, size, Vec::new());
+            assert!(
+                !app.actions
+                    .iter()
+                    .any(|action| matches!(action, Action::LoadOlder { .. })),
+                "no phone request while pinned at the bottom"
+            );
+            app.actions.clear();
+        }
+
+        let mut phone_trigger = None;
+        for _ in 0..80 {
+            run_transcript_frame(
+                &ctx,
+                &mut app,
+                &chat,
+                size,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0.0, 80.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                    source: egui::MouseWheelSource::Trackpad,
+                }],
+            );
+            let explicit = app.actions.iter().find_map(|action| match action {
+                Action::LoadOlder { explicit, .. } => Some(*explicit),
+                _ => None,
+            });
+            app.actions.clear();
+            let (offset, _) = ctx
+                .data(|data| data.get_temp::<(f32, f32)>(scroll_metrics_id(&chat.id)))
+                .unwrap();
+            if let Some(explicit) = explicit {
+                phone_trigger = Some((offset, explicit));
+                break;
+            }
+        }
+        let (offset, explicit) = phone_trigger.expect("phone prefetch fired");
+        assert!(explicit, "reader scrolling upward claims the phone request");
+        assert!(
+            offset > 150.0,
+            "phone prefetch fired proactively well above the 80 px ceiling: {offset}"
+        );
+    }
+
+    #[test]
+    fn prepend_on_same_day_locks_previously_first_bubble_when_day_chip_vanishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, events) = App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        let chat_id = "same-day-prepend@s.whatsapp.net";
+        let chat = Chat::new(chat_id.into(), "Cara".into());
+        // Keep all timestamps within the same UTC/local midday window so the
+        // older page lands on the same calendar day as the previously-first row.
+        let base = 1_700_049_600;
+        let initial = make_text_messages(chat_id, "cur", 40, base, 5);
+        let first_id = initial[0].id.clone();
+        app.conversations.insert(
+            chat_id.into(),
+            Conversation {
+                messages: initial.into(),
+                complete: false,
+                requested: true,
+                ..Default::default()
+            },
+        );
+        app.open_chat = Some(chat_id.into());
+        app.scroll_to_bottom = false;
+
+        let ctx = egui::Context::default();
+        let size = vec2(600.0, 400.0);
+        for _ in 0..3 {
+            run_transcript_frame(&ctx, &mut app, &chat, size, Vec::new());
+            app.actions.clear();
+        }
+        let before_top = ctx
+            .data(|data| data.get_temp::<Rect>(bubble_id(&chat.id, &first_id).with("rect")))
+            .expect("first message is drawn at top")
+            .top();
+
+        // Prepend 120 messages from seconds earlier on the same day, pushing
+        // `first_id` well past the virtualization margin AND removing its day chip.
+        let older = make_text_messages(chat_id, "old", 120, base - 700, 5);
+        events
+            .send(crate::backend::Event::Messages {
+                chat: chat_id.into(),
+                messages: older,
+                older: true,
+                complete: false,
+            })
+            .unwrap();
+        app.background_frame(&ctx);
+        run_transcript_frame(&ctx, &mut app, &chat, size, Vec::new());
+
+        let after_top = ctx
+            .data(|data| data.get_temp::<Rect>(bubble_id(&chat.id, &first_id).with("rect")))
+            .expect("previously first message remains drawn on screen")
+            .top();
+        assert!(
+            (after_top - before_top).abs() < 1.0,
+            "bubble jumped when its day chip vanished on prepend: before={before_top}, after={after_top}"
+        );
+    }
+
+    #[test]
+    fn top_of_history_keeps_constant_height_until_phone_exhausted() {
+        let ctx = egui::Context::default();
+        let palette = Palette::light();
+        let chat = Chat::new("top-slot@s.whatsapp.net".into(), "Dana".into());
+        let sample = make_text_messages(&chat.id, "t", 3, 1_700_000_000, 60);
+
+        let measure = |conversation: &Conversation| -> f32 {
+            let mut height = 0.0;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 300.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let start = ui.cursor().top();
+                        top_of_history(
+                            ui,
+                            crate::i18n::Locale::English,
+                            &palette,
+                            conversation,
+                            &chat,
+                            &mut [],
+                        );
+                        height = ui.cursor().top() - start;
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            height
+        };
+
+        let archive_idle = Conversation {
+            messages: sample.clone().into(),
+            complete: false,
+            loading_older: false,
+            ..Default::default()
+        };
+        let archive_loading = Conversation {
+            messages: sample.clone().into(),
+            complete: false,
+            loading_older: true,
+            ..Default::default()
+        };
+        let phone_idle = Conversation {
+            messages: sample.clone().into(),
+            complete: true,
+            fetching_phone: false,
+            phone_exhausted: false,
+            ..Default::default()
+        };
+        let phone_fetching = Conversation {
+            messages: sample.clone().into(),
+            complete: true,
+            fetching_phone: true,
+            phone_exhausted: false,
+            ..Default::default()
+        };
+        let phone_done = Conversation {
+            messages: sample.into(),
+            complete: true,
+            fetching_phone: false,
+            phone_exhausted: true,
+            ..Default::default()
+        };
+
+        let h_archive_idle = measure(&archive_idle);
+        let h_archive_loading = measure(&archive_loading);
+        let h_phone_idle = measure(&phone_idle);
+        let h_phone_fetching = measure(&phone_fetching);
+        let h_phone_done = measure(&phone_done);
+
+        assert!((h_archive_idle - h_archive_loading).abs() < 0.01);
+        assert!((h_archive_idle - h_phone_idle).abs() < 0.01);
+        assert!((h_archive_idle - h_phone_fetching).abs() < 0.01);
+        assert!(
+            h_phone_done < h_phone_fetching,
+            "collapses cleanly once phone history is exhausted ({h_phone_done} < {h_phone_fetching})"
+        );
     }
 }
 

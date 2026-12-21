@@ -74,7 +74,7 @@ use super::{
     Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, Refusal, SendTurn, Unsent, Waker,
     read_sync::ReadSync,
 };
-use crate::app::PAGE;
+use crate::app::{OLDER_PAGE, PAGE};
 use crate::archive::Archive;
 use crate::model::UploadGate;
 use crate::model::{
@@ -12981,17 +12981,21 @@ impl Worker {
     }
 
     /// Sends a page of the archive, the newest one or the one before `before`.
+    /// Initial opens stay small (`PAGE`) for a fast first frame; incremental
+    /// scrollback pages fetch `OLDER_PAGE` per SQLite round-trip so fast
+    /// continuous scrolling stays ahead of momentum.
     fn send_page(&mut self, chat: &ChatId, before: Option<super::PageKey>) {
         if self.withhold(WithheldPage::Page(chat.clone(), before.clone())) {
             return;
         }
+        let page = if before.is_some() { OLDER_PAGE } else { PAGE };
         match self.archive.messages(
             chat,
             before.as_ref().map(|(time, id)| (*time, id.as_str())),
-            PAGE + 1,
+            page + 1,
         ) {
             Ok(mut messages) => {
-                let complete = messages.len() <= PAGE;
+                let complete = messages.len() <= page;
                 if !complete {
                     messages.remove(0);
                 }
@@ -21023,6 +21027,77 @@ mod tests {
             ]
         );
         assert!(worker.withheld_pages.is_empty());
+    }
+
+    #[test]
+    fn older_archive_pages_fetch_double_the_initial_page_size() {
+        let (mut worker, events, _, _) = receipt_tests::worker();
+        const PEER: &str = "paging@s.whatsapp.net";
+        worker.archive.ensure_chat(PEER, "Paging").unwrap();
+        let total = PAGE + OLDER_PAGE + OLDER_PAGE;
+        for i in 0..total {
+            let row = Message {
+                chat: PEER.into(),
+                ..receipt_tests::own_message(&format!("m-{i:04}"), 1_700_000_000 + i as i64)
+            };
+            worker.archive.insert_message(&row, None).unwrap();
+        }
+
+        // Initial open fetches `PAGE` (60) newest messages for a fast first frame.
+        worker.load_chat(PEER.into(), None);
+        let first = events
+            .try_iter()
+            .find_map(|event| match event {
+                Event::Messages {
+                    messages,
+                    older,
+                    complete,
+                    ..
+                } => Some((messages, older, complete)),
+                _ => None,
+            })
+            .expect("initial page");
+        assert_eq!(first.0.len(), PAGE);
+        assert!(!first.1);
+        assert!(!first.2);
+
+        // Incremental scrollback fetches `OLDER_PAGE` (120) per SQLite query.
+        let oldest = &first.0[0];
+        worker.load_chat(PEER.into(), Some((oldest.timestamp, oldest.id.clone())));
+        let second = events
+            .try_iter()
+            .find_map(|event| match event {
+                Event::Messages {
+                    messages,
+                    older,
+                    complete,
+                    ..
+                } => Some((messages, older, complete)),
+                _ => None,
+            })
+            .expect("first older page");
+        assert_eq!(second.0.len(), OLDER_PAGE);
+        assert!(second.1);
+        assert!(!second.2);
+
+        // Remaining `OLDER_PAGE` messages finish the local archive cleanly.
+        let oldest = &second.0[0];
+        worker.load_chat(PEER.into(), Some((oldest.timestamp, oldest.id.clone())));
+        let third = events
+            .try_iter()
+            .find_map(|event| match event {
+                Event::Messages {
+                    messages,
+                    older,
+                    complete,
+                    ..
+                } => Some((messages, older, complete)),
+                _ => None,
+            })
+            .expect("final older page");
+        assert_eq!(third.0.len(), OLDER_PAGE);
+        assert!(third.1);
+        assert!(third.2);
     }
 
     /// The info panel's listing is private content too: asked for while
