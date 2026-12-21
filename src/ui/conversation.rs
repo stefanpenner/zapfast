@@ -3469,6 +3469,13 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         });
     let mut divider_placed = false;
     let mut divider_above_viewport = false;
+    let top_return_spot = app.top_return_spot(&chat.id).cloned();
+    let top_return_message = match top_return_spot.as_ref().map(|spot| &spot.origin) {
+        Some(crate::model::ReturnOrigin::Message(id)) => Some(id.as_str()),
+        _ => None,
+    };
+    let mut origin_visible = false;
+    let mut last_visible_id: Option<String> = None;
     let selection: Option<Vec<String>> = app
         .selection
         .as_ref()
@@ -4582,25 +4589,30 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                                 ),
                             );
                         });
-                        if visible_day.is_none()
-                            && before + measured > viewport.top()
-                            && before < viewport.bottom()
-                        {
-                            visible_day = Some((message.timestamp, day_separator_top));
-                        }
-                        if visible_anchor.is_none()
-                            && before + measured > viewport.top()
-                            && before < viewport.bottom()
-                        {
-                            let bubble_y = ui
-                                .ctx()
-                                .data(|data| {
-                                    data.get_temp::<egui::Rect>(
-                                        bubble_id(&chat.id, &message.id).with("rect"),
-                                    )
-                                })
-                                .map(|rect| rect.top() - content_top);
-                            visible_anchor = Some((message.id.clone(), row_content_y, bubble_y));
+                        let row_visible =
+                            before + measured > viewport.top() && before < viewport.bottom();
+                        if row_visible {
+                            if visible_day.is_none() {
+                                visible_day = Some((message.timestamp, day_separator_top));
+                            }
+                            if visible_anchor.is_none() {
+                                let bubble_y = ui
+                                    .ctx()
+                                    .data(|data| {
+                                        data.get_temp::<egui::Rect>(
+                                            bubble_id(&chat.id, &message.id).with("rect"),
+                                        )
+                                    })
+                                    .map(|rect| rect.top() - content_top);
+                                visible_anchor =
+                                    Some((message.id.clone(), row_content_y, bubble_y));
+                            }
+                            let last_in_row =
+                                album.and_then(|members| members.last()).unwrap_or(message);
+                            last_visible_id = Some(last_in_row.id.clone());
+                            if top_return_message.is_some_and(row_contains) {
+                                origin_visible = true;
+                            }
                         }
                         if before + height <= viewport.top() {
                             grew_above += measured - height;
@@ -4804,6 +4816,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     }
     conversation.rows = rows;
     conversation.scroll_index = Some(scroll_index);
+    conversation.viewport_anchor = last_visible_id;
     // Keep the rows on screen where they were when rows above them changed
     // height, unless this frame scrolled on purpose (to the end, a jump, or
     // the divider) or sticks to the end, where egui keeps the offset anyway.
@@ -5024,6 +5037,48 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
             &mut app.actions,
         );
     }
+    let jump_in_flight = anchored
+        || app.scroll_anchor.is_some()
+        || divider_placed
+        || active_unread.is_some_and(|(_, placed)| !placed)
+        || settling_first_show;
+    let mut show_return_pill = false;
+    if let Some(spot) = &top_return_spot
+        && !jump_in_flight
+    {
+        match &spot.origin {
+            crate::model::ReturnOrigin::Bottom => {
+                if at_bottom {
+                    app.actions.push(Action::ClearReturnSpots);
+                }
+            }
+            crate::model::ReturnOrigin::Message(_) => {
+                if moved_now && at_bottom {
+                    app.actions.push(Action::ClearReturnSpots);
+                } else if origin_visible {
+                    app.actions.push(Action::PopReturnSpot);
+                } else {
+                    show_return_pill = true;
+                }
+            }
+        }
+    }
+    if show_return_pill {
+        paint_return_to_spot_pill(
+            ui,
+            &palette,
+            app.locale,
+            &chat.id,
+            output.inner_rect,
+            !at_bottom,
+            &mut app.actions,
+        );
+    } else {
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| {
+            data.remove::<Rect>(scroll_metrics_id(&chat.id).with("return-to-spot-pill"));
+        });
+    }
     // Show a return-to-bottom button while reading older messages.
     if !at_bottom {
         let rect = output.inner_rect;
@@ -5143,6 +5198,94 @@ fn paint_jump_to_unread_pill(
     );
     if response.clicked() {
         actions.push(Action::JumpToUnread);
+    }
+}
+
+/// Floating capsule pill shown above the return-to-bottom button after jumping
+/// away from a mid-history message, returning straight back to that message on
+/// click.
+fn paint_return_to_spot_pill(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    locale: crate::i18n::Locale,
+    chat_id: &str,
+    viewport: Rect,
+    above_scroll_button: bool,
+    actions: &mut Vec<Action>,
+) {
+    #[cfg(not(test))]
+    let _ = chat_id;
+    let label = crate::i18n::gettext(locale, "Back").into_owned();
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.clone(), theme::semibold(12.5), palette.text);
+    let pad_x = 12.0;
+    let icon_w = 14.0;
+    let gap = 6.0;
+    let width =
+        (pad_x * 2.0 + icon_w + gap + galley.size().x).min((viewport.width() - 28.0).max(72.0));
+    let height = 30.0;
+    let bottom = if above_scroll_button {
+        viewport.bottom() - 66.0
+    } else {
+        viewport.bottom() - 14.0
+    };
+    let rect = Rect::from_min_max(
+        pos2(viewport.right() - 14.0 - width, bottom - height),
+        pos2(viewport.right() - 14.0, bottom),
+    );
+    #[cfg(test)]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            scroll_metrics_id(&chat_id.to_owned()).with("return-to-spot-pill"),
+            rect,
+        );
+    });
+    let response = ui
+        .interact(
+            rect,
+            ui.scope_id().with("return-to-spot-pill"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label.clone()));
+    let radius = CornerRadius::same(15);
+    ui.painter().add(
+        egui::epaint::Shadow {
+            offset: [0, 3],
+            blur: 10,
+            spread: 0,
+            color: palette.lift_shadow(),
+        }
+        .as_shape(rect, radius),
+    );
+    let fill = if response.hovered() {
+        palette.surface_hover
+    } else {
+        palette.overlay
+    };
+    ui.painter().rect_filled(rect, radius, fill);
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        Stroke::new(1.0, palette.accent.gamma_multiply(0.35)),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + pad_x + icon_w * 0.5, rect.center().y),
+        Vec2::splat(icon_w),
+    );
+    theme::paint_icon(ui, Icon::ArrowLeft, icon_rect, 14.0, palette.accent);
+    ui.painter().galley(
+        pos2(
+            icon_rect.right() + gap,
+            rect.center().y - galley.size().y * 0.5,
+        ),
+        galley,
+        palette.text,
+    );
+    if response.clicked() {
+        actions.push(Action::ReturnToJumpOrigin);
     }
 }
 
@@ -7329,7 +7472,7 @@ fn quote_block(
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.clicked() {
-        actions.push(quote_jump_action(quoted));
+        actions.push(quote_jump_from_action(quoted, &message.id));
     }
 }
 
@@ -9420,6 +9563,7 @@ pub(crate) fn copy_key_action(
 /// What clicking a quote does: the list moves to the replied message, which
 /// it brings into view, loading older history when needed. A private reply
 /// quotes a message of another chat, which opens at it.
+#[allow(dead_code)]
 pub(crate) fn quote_jump_action(quoted: &crate::model::Quoted) -> Action {
     match &quoted.chat {
         Some(chat) => Action::OpenMessage {
@@ -9427,6 +9571,21 @@ pub(crate) fn quote_jump_action(quoted: &crate::model::Quoted) -> Action {
             message: quoted.id.clone(),
         },
         None => Action::ScrollTo(quoted.id.clone()),
+    }
+}
+
+/// Clicking a quote inside `origin` records that bubble as the return spot
+/// when jumping within the same chat.
+pub(crate) fn quote_jump_from_action(quoted: &crate::model::Quoted, origin: &str) -> Action {
+    match &quoted.chat {
+        Some(chat) => Action::OpenMessage {
+            chat: chat.clone(),
+            message: quoted.id.clone(),
+        },
+        None => Action::ScrollToFrom {
+            target: quoted.id.clone(),
+            origin: origin.to_owned(),
+        },
     }
 }
 
