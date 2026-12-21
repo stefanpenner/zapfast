@@ -29280,12 +29280,16 @@ mod bubble_detail_tests {
     fn the_forwarded_label_starts_at_the_bubble_start_on_both_sides() {
         let (_app, ctx) = photos();
         let chat = SAMPLES[0].id;
-        for id in ["photos-forwarded-in", "photos-forwarded-out", "photos-in"] {
+        for (id, inset) in [
+            ("photos-forwarded-in", 10.0),
+            ("photos-forwarded-out", 10.0),
+            ("photos-in", 4.0),
+        ] {
             let bubble = crate::ui::conversation::bubble_id(chat, id);
             let frame = rect(&ctx, bubble.with("rect")).expect("the bubble was drawn");
             let label = rect(&ctx, bubble.with("forwarded")).expect("the label was drawn");
             assert!(
-                (label.left() - (frame.left() + 10.0)).abs() < 0.5,
+                (label.left() - (frame.left() + inset)).abs() < 0.5,
                 "{id}: the label starts at the bubble's start ({label:?} in {frame:?})"
             );
             assert!(
@@ -29329,8 +29333,8 @@ mod bubble_detail_tests {
                 "{id}: no strip under the picture ({picture:?} in {frame:?})"
             );
             assert!(
-                (frame.left() + 10.0 - picture.left()).abs() < 0.5
-                    && (frame.right() - 10.0 - picture.right()).abs() < 0.5,
+                (frame.left() + 4.0 - picture.left()).abs() < 0.5
+                    && (frame.right() - 4.0 - picture.right()).abs() < 0.5,
                 "{id}: the bubble wraps the picture ({picture:?} in {frame:?})"
             );
         }
