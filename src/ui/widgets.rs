@@ -624,6 +624,7 @@ pub fn unread_indicator(
 /// `scroll_area::State` and sets it only through the area's builder.
 pub fn scroll_offset_later(ctx: &egui::Context, id: egui::Id, offset: Vec2) {
     ctx.data_mut(|data| data.insert_temp(pending_offset_id(id), offset));
+    ctx.request_repaint();
 }
 
 /// The offset [`scroll_offset_later`] asked the scroll area `id` to move to,

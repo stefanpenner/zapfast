@@ -1406,6 +1406,7 @@ fn decode(
                     from,
                     turns,
                     side,
+                    matrix: None,
                     held: None,
                     frames,
                     waker,

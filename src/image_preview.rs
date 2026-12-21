@@ -355,17 +355,35 @@ impl PreviewState {
 
     /// Scales what is on screen by `factor` within the zoom limits. The
     /// limits never reverse the direction: a picture fitted below the
-    /// minimum does not grow when zoomed out, so it stays fitted.
+    /// minimum does not grow when zoomed out, so it stays fitted, and a
+    /// high-resolution picture fitted below `MIN_ZOOM` can still zoom all
+    /// the way back down to Fit.
     pub fn zoom_by(&mut self, factor: f32) {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
         let scale = self.scale();
+        let min_zoom = Self::MIN_ZOOM.min(self.fit_scale);
         let zoom = if factor > 1.0 {
             (scale * factor).min(Self::MAX_ZOOM).max(scale)
         } else {
-            (scale * factor).max(Self::MIN_ZOOM).min(scale)
+            (scale * factor).max(min_zoom).min(scale)
         };
+        let snap_threshold = if self.fit_scale <= Self::MIN_ZOOM {
+            self.fit_scale * 1.005
+        } else {
+            self.fit_scale * 1.0005
+        };
+        if factor < 1.0
+            && self.fit_scale < 1.0
+            && !self.fit
+            && scale > self.fit_scale
+            && zoom <= snap_threshold
+        {
+            self.fit = true;
+            self.zoom = 1.0;
+            return;
+        }
         if zoom != scale {
             self.zoom = zoom;
             self.fit = false;
@@ -381,6 +399,16 @@ impl PreviewState {
     pub fn actual_size(&mut self) {
         self.fit = false;
         self.zoom = 1.0;
+    }
+
+    /// Sets an explicit zoom scale within the preview limits.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        if !zoom.is_finite() || zoom <= 0.0 {
+            return;
+        }
+        let min_zoom = Self::MIN_ZOOM.min(self.fit_scale);
+        self.fit = false;
+        self.zoom = zoom.clamp(min_zoom, Self::MAX_ZOOM);
     }
 }
 
@@ -913,12 +941,27 @@ mod tests {
         preview.zoom_by(1.1);
         assert!((preview.zoom() - 0.11).abs() < 1e-6);
 
+        // A high-resolution photo fitted below MIN_ZOOM can still zoom all the
+        // way back out to Fit instead of getting trapped at 25%.
         preview.actual_size();
         preview.zoom_by(3.9);
         preview.zoom_by(1.1);
         assert_eq!(preview.zoom(), 4.0);
         preview.zoom_by(0.001);
-        assert_eq!(preview.zoom(), 0.25);
+        assert!(
+            preview.is_fit(),
+            "zooming all the way out snaps back to Fit"
+        );
+        assert_eq!(preview.scale(), 0.1);
+
+        // A normal-sized photo still clamps down to MIN_ZOOM (0.25).
+        let mut normal = fixture();
+        normal.actual_size();
+        normal.zoom_by(3.9);
+        normal.zoom_by(1.1);
+        assert_eq!(normal.zoom(), 4.0);
+        normal.zoom_by(0.001);
+        assert_eq!(normal.zoom(), 0.25);
     }
 
     #[test]

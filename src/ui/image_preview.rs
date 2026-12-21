@@ -533,7 +533,7 @@ fn header(
                             actions.push(Action::SaveAttachmentAs { path, name });
                         }
                     }
-                    // Not here yet: fetch it, and return to the chat with it.
+                    // Not here yet: fetch it right in place, keeping the viewer open.
                     None => {
                         if theme::icon_button(
                             ui,
@@ -545,11 +545,10 @@ fn header(
                         )
                         .clicked()
                         {
-                            actions.push(Action::CloseImagePreview);
                             actions.push(Action::Download {
                                 // Asked for in the viewer.
                                 manual: true,
-                                card: None,
+                                card: preview.card(),
                                 chat: chat.to_owned(),
                                 message: message.clone(),
                             });
@@ -840,20 +839,25 @@ fn neighbor_indices(index: usize, len: usize) -> Vec<usize> {
     out
 }
 
+/// The media entry for `message` (or one of its carousel cards).
+fn media_for(content: &crate::model::Content, card: Option<usize>) -> Option<&crate::model::Media> {
+    match card {
+        None => content.media(),
+        Some(index) => match content {
+            crate::model::Content::Interactive {
+                card: Some(card), ..
+            } => card.carousel.get(index)?.image.as_ref(),
+            _ => None,
+        },
+    }
+}
+
 /// Known pixel dimensions of `message` (or one of its carousel cards) from the
 /// loaded conversation, when available, so an inline thumbnail placeholder
 /// never upscales past a small original photo's 1:1 size.
 fn declared_dimensions(app: &App, chat: &str, message: &str, card: Option<usize>) -> Option<Vec2> {
     let content = &app.conversations.get(chat)?.message(message)?.content;
-    let media = match card {
-        None => content.media()?,
-        Some(index) => match content {
-            crate::model::Content::Interactive {
-                card: Some(card), ..
-            } => card.carousel.get(index)?.image.as_ref()?,
-            _ => return None,
-        },
-    };
+    let media = media_for(content, card)?;
     let (width, height) = (media.width?, media.height?);
     (width > 0 && height > 0).then_some(vec2(width as f32, height as f32))
 }
@@ -993,7 +997,16 @@ fn still(
         let idle = crate::model::MediaState::Idle;
         let state = app.viewer_media_state.get(message).unwrap_or(&idle);
         pending(
-            app, ui, thumbnail, video, message, chat, stage, state, actions,
+            app,
+            ui,
+            thumbnail,
+            video,
+            message,
+            preview.card(),
+            chat,
+            stage,
+            state,
+            actions,
         );
         return StillDraw {
             drawn: None,
@@ -1006,20 +1019,40 @@ fn still(
     match image.load_for_size(ui.ctx(), canvas) {
         Ok(egui::load::TexturePoll::Ready { texture }) => {
             preview.set_held_photo(crate::util::image_uri(path));
-            let size = display_size(texture.size, canvas, preview.is_fit(), preview.zoom());
+            let old_size = display_size(texture.size, canvas, preview.is_fit(), preview.zoom());
             if preview.is_fit() && texture.size.x > 0.0 {
-                preview.set_fit_scale(size.x / texture.size.x);
+                preview.set_fit_scale(old_size.x / texture.size.x);
             }
             let scroll_id = ui.make_persistent_id(egui::IdSalt::new("image-preview-scroll"));
             let trackpad = app.scrolling.from_trackpad();
-            // Read before the scroll area, which would otherwise take the
-            // wheel. The zoom lands on the preview the viewer will put back,
-            // so the next frame lays out the new size.
-            let zoom = zoom_input(ui, stage, trackpad).map(|(factor, pointer)| {
-                preview.zoom_by(factor);
-                let zoomed = display_size(texture.size, canvas, preview.is_fit(), preview.zoom());
-                (pointer, zoomed)
+            let pending_offset = crate::ui::widgets::take_scroll_offset(ui.ctx(), scroll_id);
+            let current_offset = pending_offset.unwrap_or_else(|| {
+                let raw = egui::scroll_area::State::load(ui.ctx(), scroll_id)
+                    .map(|state| state.clamped_offset())
+                    .unwrap_or(Vec2::ZERO);
+                let limit = (canvas.max(old_size) - canvas).max(Vec2::ZERO);
+                raw.clamp(Vec2::ZERO, limit)
             });
+            // Read before the scroll area, which would otherwise take the
+            // wheel. Resize and anchor the scroll offset on the SAME frame so
+            // pinch and wheel zoom stay locked under the pointer with zero lag.
+            let (size, forced_offset) = if let Some((factor, pointer)) =
+                zoom_input(ui, stage, trackpad)
+            {
+                preview.zoom_by(factor);
+                let new_size = display_size(texture.size, canvas, preview.is_fit(), preview.zoom());
+                let anchored = crate::image_preview::anchored_offset(
+                    canvas,
+                    old_size,
+                    new_size,
+                    current_offset,
+                    pointer,
+                    pointer,
+                );
+                (new_size, Some(anchored))
+            } else {
+                (old_size, pending_offset)
+            };
             let area = egui::ScrollArea::both()
                 .id_salt("image-preview-scroll")
                 .auto_shrink([false, false])
@@ -1030,8 +1063,7 @@ fn still(
                 })
                 .on_hover_cursor(egui::CursorIcon::Grab)
                 .on_drag_cursor(egui::CursorIcon::Grabbing);
-            // A zoom or double click last frame keeps its point in place.
-            let area = match crate::ui::widgets::take_scroll_offset(ui.ctx(), scroll_id) {
+            let area = match forced_offset {
                 Some(anchored) => area.scroll_offset(anchored),
                 None => area,
             };
@@ -1093,35 +1125,27 @@ fn still(
                 .inner
             });
             let (picture, double_clicked) = output.inner;
-            // Handed to the next frame's scroll area, which lays out the
-            // zoomed size with the pointed-at pixel still under the pointer.
-            if let Some((pointer, zoomed)) = zoom {
-                let anchored = crate::image_preview::anchored_offset(
-                    canvas,
-                    size,
-                    zoomed,
-                    output.state.clamped_offset(),
-                    pointer,
-                    pointer,
-                );
-                crate::ui::widgets::scroll_offset_later(ui.ctx(), scroll_id, anchored);
-            }
-            // A double click switches between fitting the window and the
-            // original size. The original size opens with the clicked point in
-            // the middle: the offset is stored for the next frame, which lays
-            // out the new size.
+            // A double click switches between fitting the window and 1:1
+            // original size (or 2x for small photos that already fit at 1:1),
+            // opening with the clicked point in the middle.
             if let Some(pos) = double_clicked {
                 if preview.is_fit() {
+                    let target_zoom = if preview.scale() >= 0.99 { 2.0 } else { 1.0 };
+                    let target_size = display_size(texture.size, canvas, false, target_zoom);
                     let anchored = crate::image_preview::anchored_offset(
                         canvas,
                         size,
-                        texture.size,
+                        target_size,
                         output.state.clamped_offset(),
                         pos - stage.min,
                         canvas / 2.0,
                     );
                     crate::ui::widgets::scroll_offset_later(ui.ctx(), scroll_id, anchored);
-                    preview.actual_size();
+                    if target_zoom > 1.0 {
+                        preview.set_zoom(target_zoom);
+                    } else {
+                        preview.actual_size();
+                    }
                 } else {
                     preview.fit();
                 }
@@ -1196,6 +1220,7 @@ fn pending(
     thumbnail: Option<&[u8]>,
     video: bool,
     message: &str,
+    card: Option<usize>,
     chat: &str,
     stage: Rect,
     state: &crate::model::MediaState,
@@ -1216,6 +1241,35 @@ fn pending(
             48.0,
             palette.secondary,
         );
+    }
+    // Automatically fetch undownloaded photos when stepping through the
+    // gallery under normal auto-download rules so browsing does not stall on
+    // manual Download buttons.
+    if !video
+        && app.settings.auto_download
+        && matches!(state, crate::model::MediaState::Idle)
+        && !chat.is_empty()
+        && !message.is_empty()
+    {
+        let allowed = app
+            .conversations
+            .get(chat)
+            .and_then(|conversation| conversation.message(message))
+            .and_then(|row| media_for(&row.content, card))
+            .is_none_or(|media| {
+                matches!(media.state, crate::model::MediaState::Idle)
+                    && media.is_within_download_limit()
+            });
+        if allowed {
+            actions.push(Action::Download {
+                manual: false,
+                card,
+                chat: chat.to_owned(),
+                message: message.to_owned(),
+            });
+            theme::paint_spinner(ui, disc, 28.0, palette.text);
+            return;
+        }
     }
     // A download that is running says so, and one that failed shows the
     // worker's own message, the way the chat bubble does: a button that
@@ -1264,7 +1318,7 @@ fn pending(
         actions.push(Action::Download {
             // Asked for in the viewer.
             manual: true,
-            card: None,
+            card,
             chat: chat.to_owned(),
             message: message.to_owned(),
         });
@@ -1433,8 +1487,10 @@ fn strip_bar(
     // Only the room the row cannot fill becomes padding. Adding half the width
     // on each side whatever the row needs made the content wider than the
     // strip, so the bar showed even for three items.
+    let pitch = THUMB + STRIP_GAP;
     let row = album.len() as f32 * THUMB + album.len().saturating_sub(1) as f32 * STRIP_GAP;
     let pad = ((inner.width() - row) * 0.5).max(0.0);
+    let total_width = row + 2.0 * pad;
     // The strip is centred on the current item once, when the viewer moves to
     // another one. Asking for it every frame fights the wheel and the bar: egui
     // pulls the strip back to the current thumbnail as soon as the user scrolls
@@ -1450,6 +1506,14 @@ fn strip_bar(
     if moved {
         ui.ctx().data_mut(|data| data.insert_temp(centred, key));
     }
+    let target_offset = moved
+        .then(|| album.iter().position(is_current))
+        .flatten()
+        .map(|index| {
+            let item_center = pad + index as f32 * pitch + THUMB * 0.5;
+            let max_scroll = (total_width - inner.width()).max(0.0);
+            (item_center - inner.width() * 0.5).clamp(0.0, max_scroll)
+        });
     let mut child = ui.new_child(UiBuilder::new().max_rect(inner));
     // The app style floats scrollbars over content. This strip needs the bar
     // under the thumbs, with a handle that is not the same colour as its rail.
@@ -1461,65 +1525,64 @@ fn strip_bar(
         scroll.bar_outer_margin = 2.0;
         scroll.foreground_color = true;
     }
-    egui::ScrollArea::horizontal()
+    let area = egui::ScrollArea::horizontal()
         .id_salt("viewer-strip")
-        .auto_shrink([false, false])
-        .show(&mut child, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 0.0;
-                ui.set_min_height(THUMB);
-                ui.add_space(pad);
-                for (index, item) in album.iter().enumerate() {
-                    if index > 0 {
-                        ui.add_space(STRIP_GAP);
-                    }
-                    let (thumb_rect, response) =
-                        ui.allocate_exact_size(Vec2::splat(THUMB), Sense::click());
-                    if moved && is_current(item) {
-                        // Keep the picture being looked at in the middle of the
-                        // strip as the album is stepped through.
-                        ui.scroll_to_rect_animation(
-                            thumb_rect,
-                            Some(egui::Align::Center),
-                            egui::style::ScrollAnimation::none(),
-                        );
-                    }
-                    if ui.is_rect_visible(thumb_rect) {
-                        thumb(ui, &palette, chat, item, thumb_rect, is_current(item));
-                    }
-                    // Custom-painted and clickable, so it needs the same focus
-                    // reveal and label every other custom control registers.
-                    // The kind is looked up on its own so both literals stay
-                    // direct arguments of `gettext` and the extractor emits
-                    // them; picking between them inside the call hides both.
-                    let kind = if item.video {
-                        crate::i18n::gettext(app.locale, "Video")
-                    } else {
-                        crate::i18n::gettext(app.locale, "Photo")
-                    };
-                    let label = format!("{} {}", kind, index + 1);
-                    response.widget_info(|| {
-                        egui::WidgetInfo::selected(
-                            egui::Role::Button,
-                            ui.is_enabled(),
-                            is_current(item),
-                            &label,
-                        )
-                    });
-                    theme::reveal_focus(&response);
-                    if response
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
-                        actions.push(Action::ViewImage {
-                            message: item.id.clone(),
-                            card: item.card,
-                        });
-                    }
-                }
-                ui.add_space(pad);
+        .auto_shrink([false, false]);
+    let area = match target_offset {
+        Some(offset) => area.horizontal_scroll_offset(offset),
+        None => area,
+    };
+    area.show_viewport(&mut child, |ui, viewport| {
+        let (strip_rect, _) = ui.allocate_exact_size(vec2(total_width, THUMB), Sense::hover());
+        if album.is_empty() {
+            return;
+        }
+        let first = (((viewport.min.x - pad) / pitch).floor() as isize - 2)
+            .clamp(0, album.len().saturating_sub(1) as isize) as usize;
+        let last = (((viewport.max.x - pad) / pitch).ceil() as isize + 2)
+            .clamp(0, album.len().saturating_sub(1) as isize) as usize;
+        for (index, item) in album.iter().enumerate().take(last + 1).skip(first) {
+            let x = strip_rect.min.x + pad + index as f32 * pitch;
+            let thumb_rect = Rect::from_min_size(pos2(x, strip_rect.min.y), Vec2::splat(THUMB));
+            let response = ui.interact(
+                thumb_rect,
+                ui.scope_id().with(("strip-thumb", index)),
+                Sense::click(),
+            );
+            if ui.is_rect_visible(thumb_rect) {
+                thumb(ui, &palette, chat, item, thumb_rect, is_current(item));
+            }
+            // Custom-painted and clickable, so it needs the same focus
+            // reveal and label every other custom control registers.
+            // The kind is looked up on its own so both literals stay
+            // direct arguments of `gettext` and the extractor emits
+            // them; picking between them inside the call hides both.
+            let kind = if item.video {
+                crate::i18n::gettext(app.locale, "Video")
+            } else {
+                crate::i18n::gettext(app.locale, "Photo")
+            };
+            let label = format!("{} {}", kind, index + 1);
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(
+                    egui::Role::Button,
+                    ui.is_enabled(),
+                    is_current(item),
+                    &label,
+                )
             });
-        });
+            theme::reveal_focus(&response);
+            if response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .clicked()
+            {
+                actions.push(Action::ViewImage {
+                    message: item.id.clone(),
+                    card: item.card,
+                });
+            }
+        }
+    });
 }
 
 /// Where a strip tile's picture comes from.
@@ -1704,15 +1767,17 @@ mod tile_tests {
                 sender_name: None,
             };
             let ctx = egui::Context::default();
+            crate::bounded_image::install(&ctx);
+            let uri = crate::bounded_image::scaled_uri(&path, Vec2::splat(THUMB), 1.0);
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
                 let mut texture = None;
                 let rect = Rect::from_min_size(pos2(20.0, 20.0), Vec2::splat(THUMB));
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    if let crate::animation::Frame::Ready(ready) =
-                        crate::animation::frame(ui, &path, rect, false)
+                    if let Ok(egui::load::TexturePoll::Ready { texture: ready }) =
+                        egui::Image::new(uri.clone()).load_for_size(ui.ctx(), rect.size())
                     {
-                        texture = Some(ready.id());
+                        texture = Some(ready.id);
                     }
                     thumb(
                         ui,
@@ -1743,7 +1808,7 @@ mod tile_tests {
                 output.textures_delta.clear();
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "poster did not arrive"
+                    "thumbnail did not arrive"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -1789,47 +1854,70 @@ fn thumb(
     current: bool,
 ) {
     ui.painter().rect_filled(rect, 6.0, palette.surface_hover);
-    let generated = if tile_of(item) == Tile::Downloaded {
-        item.path.as_deref().and_then(
-            |path| match crate::animation::frame(ui, path, rect, false) {
-                crate::animation::Frame::Ready(texture) => Some(texture),
-                _ => None,
-            },
-        )
-    } else {
-        None
-    };
-    match (tile_of(item), item.thumbnail.as_deref(), generated.as_ref()) {
+    match tile_of(item) {
         // A message id is only unique inside its chat, and the image cache
         // keeps the first bytes for a URI, so the chat has to be part of it.
-        (Tile::Stored, Some(bytes), _) => {
-            // A carousel's cards share their message's id, and each has its
-            // own preview, so the card is part of the key too.
-            let key = match item.card {
-                Some(card) => super::conversation::carousel_thumbnail_key(&item.id, card),
-                None => item.id.clone(),
-            };
-            let image = egui::Image::new(thumbnail_uri(ui.ctx(), chat, &key, bytes));
-            if let Ok(egui::load::TexturePoll::Ready { texture }) =
-                image.load_for_size(ui.ctx(), rect.size())
-            {
-                // Match the info panel's square thumbnails: crop the longer
-                // side instead of stretching the whole picture into the tile.
-                let size = texture.size.max(Vec2::splat(1.0));
-                let uv = Vec2::splat(size.min_elem()) / size;
-                image
-                    .uv(Rect::from_center_size(pos2(0.5, 0.5), uv))
-                    .corner_radius(6.0)
-                    .paint_at(ui, rect);
+        Tile::Stored => {
+            if let Some(bytes) = item.thumbnail.as_deref() {
+                // A carousel's cards share their message's id, and each has its
+                // own preview, so the card is part of the key too.
+                let key = match item.card {
+                    Some(card) => super::conversation::carousel_thumbnail_key(&item.id, card),
+                    None => item.id.clone(),
+                };
+                let image = egui::Image::new(thumbnail_uri(ui.ctx(), chat, &key, bytes));
+                if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                    image.load_for_size(ui.ctx(), rect.size())
+                {
+                    // Match the info panel's square thumbnails: crop the longer
+                    // side instead of stretching the whole picture into the tile.
+                    let size = texture.size.max(Vec2::splat(1.0));
+                    let uv = Vec2::splat(size.min_elem()) / size;
+                    image
+                        .uv(Rect::from_center_size(pos2(0.5, 0.5), uv))
+                        .corner_radius(6.0)
+                        .paint_at(ui, rect);
+                }
             }
         }
-        (_, _, Some(texture)) => {
-            let fitted = fit_within(texture.resolution_vec2(), rect);
-            egui::Image::from_texture(texture)
-                .corner_radius(6.0)
-                .paint_at(ui, fitted);
+        Tile::Downloaded if !item.video => {
+            if let Some(path) = item.path.as_deref() {
+                let uri = crate::bounded_image::scaled_uri(
+                    path,
+                    Vec2::splat(THUMB),
+                    ui.ctx().pixels_per_point(),
+                );
+                crate::image_cache::touch(ui.ctx(), &uri);
+                let image = egui::Image::new(uri);
+                if let Ok(egui::load::TexturePoll::Ready { texture }) =
+                    image.load_for_size(ui.ctx(), rect.size())
+                {
+                    let fitted = fit_within(texture.size, rect);
+                    image.corner_radius(6.0).paint_at(ui, fitted);
+                } else {
+                    theme::paint_icon(ui, Icon::Image, rect, 22.0, palette.secondary);
+                }
+            } else {
+                theme::paint_icon(ui, Icon::Image, rect, 22.0, palette.secondary);
+            }
         }
-        _ => {
+        Tile::Downloaded => {
+            let generated = item.path.as_deref().and_then(|path| {
+                match crate::animation::frame(ui, path, rect, false) {
+                    crate::animation::Frame::Ready(texture) => Some(texture),
+                    _ => None,
+                }
+            });
+            if let Some(texture) = generated.as_ref() {
+                let fitted = fit_within(texture.resolution_vec2(), rect);
+                egui::Image::from_texture(texture)
+                    .corner_radius(6.0)
+                    .paint_at(ui, fitted);
+            } else {
+                theme::paint_icon(ui, Icon::Video, rect, 22.0, palette.secondary);
+            }
+        }
+        Tile::Icon => {
             theme::paint_icon(
                 ui,
                 if item.video { Icon::Video } else { Icon::Image },
@@ -2161,6 +2249,11 @@ fn zoom_input(ui: &mut egui::Ui, area: Rect, trackpad: bool) -> Option<(f32, Vec
                 .iter()
                 .any(|event| matches!(event, egui::Event::Zoom(_)));
         let mut factor = input.zoom_delta();
+        if pinch && factor != 1.0 {
+            // Suppress trackpad finger drift during a two-finger pinch so the
+            // ScrollArea never pans against the same-frame anchored offset.
+            input.smooth_scroll_delta = Vec2::ZERO;
+        }
         if !pinch {
             // Without a pinch the zoom came from Ctrl/Cmd+wheel (Windows
             // touchpad pinches included), to which egui applies its own curve,
@@ -2522,6 +2615,7 @@ mod tests {
             height: Some(height),
             album: None,
             path,
+            hd: false,
             state: crate::model::MediaState::Idle,
         }
     }
@@ -2577,6 +2671,7 @@ mod tests {
             card: None,
             timestamp: 0,
             video,
+            hd: false,
             path,
             thumbnail: None,
             sender: String::new(),
@@ -2597,7 +2692,7 @@ mod tests {
         app.conversations.insert(
             "chat".into(),
             crate::app::Conversation {
-                messages: vec![missing_row],
+                messages: vec![missing_row].into(),
                 ..Default::default()
             },
         );
@@ -2734,7 +2829,8 @@ mod tests {
                     // 2048x2048 = 16 MiB RGBA each -> 1 fits, 2 exceed 24 MiB
                     declared_image("m-mid-prev", &mid_prev, 2048, 2048),
                     declared_image("m-mid-next", &mid_next, 2048, 2048),
-                ],
+                ]
+                .into(),
                 ..Default::default()
             },
         );
@@ -2743,6 +2839,7 @@ mod tests {
             card: None,
             timestamp: 0,
             video: false,
+            hd: false,
             path: Some(path.to_path_buf()),
             thumbnail: None,
             sender: String::new(),
@@ -3065,7 +3162,7 @@ mod tests {
         app.conversations.insert(
             "chat".into(),
             crate::app::Conversation {
-                messages: vec![row],
+                messages: vec![row].into(),
                 ..Default::default()
             },
         );
@@ -3312,6 +3409,168 @@ mod tests {
                 .iter()
                 .any(|action| matches!(action, Action::CloseImagePreview)),
             "clicking the empty stage beside the loading placeholder must close the viewer"
+        );
+    }
+
+    #[test]
+    fn strip_bar_virtualizes_large_albums_and_centers_active_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _events) = App::headless(
+            crate::paths::AppDirs::under(dir.path()),
+            crate::settings::Settings::default(),
+        );
+        let album: Vec<MediaItem> = (0..2000)
+            .map(|i| MediaItem {
+                id: format!("m{i}"),
+                card: None,
+                timestamp: i as i64,
+                video: false,
+                hd: false,
+                path: None,
+                thumbnail: None,
+                sender: String::new(),
+                sender_name: None,
+            })
+            .collect();
+        let ctx = egui::Context::default();
+        let strip_rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, STRIP));
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(strip_rect),
+                ..Default::default()
+            },
+            |ui| {
+                strip_bar(
+                    &app,
+                    ui,
+                    &album,
+                    "chat",
+                    ("m1000", None),
+                    strip_rect,
+                    &mut actions,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        // A 600px strip holds ~10 visible 56px tiles (+2 margin each side);
+        // virtualized rendering must stay O(visible), nowhere near 2,000 items.
+        assert!(
+            output.shapes.len() < 120,
+            "strip_bar should virtualize 2,000 items, got {} shapes",
+            output.shapes.len()
+        );
+    }
+
+    #[test]
+    fn pending_photo_auto_downloads_when_enabled_and_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(dir.path()),
+            crate::settings::Settings::default(),
+        );
+        let ctx = egui::Context::default();
+        let stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0));
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(stage),
+                ..Default::default()
+            },
+            |ui| {
+                pending(
+                    &app,
+                    ui,
+                    None,
+                    false,
+                    "m1",
+                    None,
+                    "chat",
+                    stage,
+                    &crate::model::MediaState::Idle,
+                    &mut actions,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                Action::Download {
+                    manual: false,
+                    card: None,
+                    chat,
+                    message,
+                } if chat == "chat" && message == "m1"
+            )),
+            "expected automatic download for idle photo, got {actions:?}"
+        );
+
+        // With auto_download disabled, opening an undownloaded photo does not
+        // auto-start a download.
+        app.settings.auto_download = false;
+        actions.clear();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(stage),
+                ..Default::default()
+            },
+            |ui| {
+                pending(
+                    &app,
+                    ui,
+                    None,
+                    false,
+                    "m1",
+                    None,
+                    "chat",
+                    stage,
+                    &crate::model::MediaState::Idle,
+                    &mut actions,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        assert!(
+            actions.is_empty(),
+            "auto_download=false must not auto-download, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn pinch_zoom_suppresses_concurrent_scroll_delta() {
+        let ctx = egui::Context::default();
+        let stage = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0));
+        let mut zoom = None;
+        let mut leftover_scroll = Vec2::ZERO;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(stage),
+                events: vec![
+                    egui::Event::PointerMoved(stage.center()),
+                    egui::Event::Zoom(1.25),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: vec2(12.0, -18.0),
+                        modifiers: egui::Modifiers::NONE,
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Trackpad,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                zoom = zoom_input(ui, stage, true);
+                leftover_scroll = ui.input(|input| input.smooth_scroll_delta);
+            },
+        );
+        output.textures_delta.clear();
+        let (factor, _) = zoom.expect("pinch returns zoom factor");
+        assert!((factor - 1.25).abs() < 1e-4);
+        assert_eq!(
+            leftover_scroll,
+            Vec2::ZERO,
+            "pinch must suppress trackpad scroll drift"
         );
     }
 }

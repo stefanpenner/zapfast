@@ -488,12 +488,46 @@ fn seconds_left(elapsed: Duration, moved: u64, rest: u64) -> Option<u32> {
         .then(|| (elapsed.as_secs_f64() * rest as f64 / moved as f64).ceil() as u32)
 }
 
+/// Buffered file sink for streaming downloads so writes coalesce into 64 KiB
+/// batches instead of issuing a syscall per decrypted chunk.
+struct BufferedFile(std::io::BufWriter<std::fs::File>);
+
+impl BufferedFile {
+    fn new(file: std::fs::File) -> Self {
+        Self(std::io::BufWriter::with_capacity(64 * 1024, file))
+    }
+}
+
+impl Write for BufferedFile {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Seek for BufferedFile {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.0.seek(position)
+    }
+}
+
+impl DownloadWriter for BufferedFile {
+    fn truncate(&mut self, len: u64) -> io::Result<()> {
+        self.0.flush()?;
+        self.0.get_ref().set_len(len)
+    }
+}
+
 /// A streaming download sink that refuses to grow beyond the attachment limit.
 ///
 /// WhatsApp's declared file length is useful to reject an oversized attachment
 /// before connecting, but it is not trusted as the enforcement point.
 struct LimitedWriter<W> {
     inner: W,
+    position: u64,
     limit: u64,
     /// Reports how much of the declared length has arrived.
     progress: Option<(Progress, u64)>,
@@ -503,6 +537,7 @@ impl<W> LimitedWriter<W> {
     fn new(inner: W, limit: u64, progress: Option<(Progress, u64)>) -> Self {
         Self {
             inner,
+            position: 0,
             limit,
             progress,
         }
@@ -511,14 +546,14 @@ impl<W> LimitedWriter<W> {
 
 impl<W: Write + Seek> Write for LimitedWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        let position = self.inner.stream_position()?;
-        let remaining = self.limit.saturating_sub(position);
+        let remaining = self.limit.saturating_sub(self.position);
         if bytes.len() as u64 > remaining {
             return Err(io::Error::other(ATTACHMENT_LIMIT_ERROR));
         }
         let written = self.inner.write(bytes)?;
+        self.position = self.position.saturating_add(written as u64);
         if let Some((progress, total)) = &mut self.progress {
-            progress.report(position + written as u64, *total);
+            progress.report(self.position, *total);
         }
         Ok(written)
     }
@@ -530,7 +565,9 @@ impl<W: Write + Seek> Write for LimitedWriter<W> {
 
 impl<W: Seek> Seek for LimitedWriter<W> {
     fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
-        self.inner.seek(position)
+        let pos = self.inner.seek(position)?;
+        self.position = pos;
+        Ok(pos)
     }
 }
 
@@ -621,12 +658,17 @@ async fn fetch_attachment(
     let result = client
         .download_to_writer(
             downloadable,
-            LimitedWriter::new(file, limit, progress.zip(downloadable.file_length())),
+            LimitedWriter::new(
+                BufferedFile::new(file),
+                limit,
+                progress.zip(downloadable.file_length()),
+            ),
             Default::default(),
         )
         .await;
     match result {
-        Ok(writer) => {
+        Ok(mut writer) => {
+            writer.flush().map_err(|error| error.to_string())?;
             // Close the verified file before publishing it, including on Windows.
             drop(writer);
             // The staging file is removed on the way out if it was not
@@ -11751,6 +11793,26 @@ impl Worker {
             );
             return;
         }
+        // Large HD copies (> 1.5 MiB) would delay showing the photo while a
+        // fast standard copy is already available: fetch the standard copy
+        // first so the photo appears immediately, and silently upgrade to HD
+        // in the background once it lands.
+        const HD_DIRECT_DOWNLOAD_LIMIT: u64 = 1_500_000;
+        let hd_image = if let Some(hd) = hd_image {
+            let defer_to_background = hd.file_length.is_none_or(|len| {
+                len > HD_DIRECT_DOWNLOAD_LIMIT && len <= ATTACHMENT_DOWNLOAD_LIMIT
+            }) && downloadable
+                .file_length()
+                .is_none_or(|std_len| hd.file_length.is_none_or(|hd_len| std_len < hd_len));
+            if defer_to_background {
+                self.pending_hd_upgrades.insert((chat.clone(), id.clone()));
+                None
+            } else {
+                Some(hd)
+            }
+        } else {
+            None
+        };
         let limit = if manual {
             u64::MAX
         } else {
@@ -18069,6 +18131,23 @@ mod tests {
             .seek(SeekFrom::Start(0))
             .expect("rewinds after clearing");
         writer.write_all(b"xyz").expect("can retry after clearing");
+
+        // Verify BufferedFile flushes and truncates cleanly across >64 KiB writes.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buffered.bin");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let mut buffered = LimitedWriter::new(BufferedFile::new(file), 100_000, None);
+        let chunk = vec![0x5Au8; 70_000];
+        buffered.write_all(&chunk).expect("writes >64 KiB");
+        buffered.flush().expect("flushes");
+        drop(buffered);
+        assert_eq!(std::fs::read(&path).unwrap(), chunk);
     }
 
     /// Percents the window hears about, in order.
