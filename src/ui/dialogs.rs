@@ -1091,10 +1091,15 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         let (logo, _) = ui.allocate_exact_size(egui::Vec2::splat(44.0), egui::Sense::hover());
         theme::mark(ui, logo.center(), 44.0);
         ui.vertical(|ui| {
-            theme::text(ui, "ZapFast", theme::bold(17.0), palette.text);
+            theme::text(ui, "ZapFat", theme::bold(17.0), palette.text);
             let version_label = crate::i18n::gettext(app.locale, "Version {version}")
                 .replace("{version}", env!("CARGO_PKG_VERSION"));
-            theme::text(ui, version_label, theme::regular(13.0), palette.secondary);
+            theme::text(
+                ui,
+                format!("{version_label} · Apple Silicon fork of ZapFast"),
+                theme::regular(13.0),
+                palette.secondary,
+            );
         });
     });
     ui.add_space(6.0);
@@ -1128,6 +1133,12 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         {
             app.actions
                 .push(Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").to_owned()));
+        }
+        theme::text(ui, "·", theme::regular(13.0), palette.dim);
+        if theme::link(ui, "ZapFast", theme::medium(13.0), palette.link).clicked() {
+            app.actions.push(Action::OpenUrl(
+                "https://github.com/crmne/zapfast".to_owned(),
+            ));
         }
         theme::text(ui, "·", theme::regular(13.0), palette.dim);
         if theme::link(ui, "fastframe", theme::medium(13.0), palette.link).clicked() {

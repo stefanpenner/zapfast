@@ -1934,7 +1934,7 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         ui.vertical(|ui| {
             theme::text(
                 ui,
-                format!("ZapFast {}", env!("CARGO_PKG_VERSION")),
+                format!("ZapFat {} (ZapFast fork)", env!("CARGO_PKG_VERSION")),
                 theme::semibold(16.0),
                 palette.text,
             );
@@ -1992,6 +1992,19 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         {
             app.actions
                 .push(Action::OpenUrl(env!("CARGO_PKG_REPOSITORY").to_owned()));
+        }
+        if theme::soft_button(
+            ui,
+            &palette,
+            Some(Icon::ExternalLink),
+            "Upstream ZapFast",
+            false,
+        )
+        .clicked()
+        {
+            app.actions.push(Action::OpenUrl(
+                "https://github.com/crmne/zapfast".to_owned(),
+            ));
         }
     });
     ui.add_space(14.0);

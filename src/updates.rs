@@ -9,9 +9,11 @@ pub use fastframe_update::{
     CHECK_INTERVAL, DownloadState, Installation, Kind, Prepared, Release, Source, Unsupported,
     Updater,
 };
-use fastframe_update::{MacConfig, ReqwestTransport, UpdateConfig};
+use fastframe_update::{MacConfig, MacTarget, ReqwestTransport, UpdateConfig};
 
-/// ZapFast's releases and the names its installations have had.
+/// ZapFat's releases on `stefanpenner/zapfat`, keeping ZapFast's drop-in
+/// macOS bundle identity (`ZapFast.app` / `me.paolino.fastsapp`) so existing
+/// ZapFast archives and Keychain entries carry over without re-linking.
 pub const CONFIG: UpdateConfig = UpdateConfig {
     // Cask and bundle names from before the rename. This also accepts
     // fastsapp-* marker files and `fastsapp <version>` answers, which no
@@ -22,12 +24,13 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
         executable_names: &[],
         legacy_bundle_names: &["FastsApp.app"],
     },
-    publisher_key: Some(include_str!("../assets/update-public-key.hex")),
-    // The next release key, backed up outside GitHub. Releases stay signed
-    // with the current key until installs trust this one too.
-    additional_publisher_keys: &[include_str!("../assets/update-public-key-next.hex")],
+    mac_target: MacTarget::Arm64Only,
+    // Verify downloaded releases against `checksums.txt` served from
+    // `stefanpenner/zapfat` GitHub Releases (never upstream's signing keys).
+    publisher_key: None,
+    additional_publisher_keys: &[],
     ..UpdateConfig::new(
-        "crmne/zapfast",
+        "stefanpenner/zapfat",
         "ZapFast",
         "zapfast",
         env!("CARGO_PKG_VERSION"),
@@ -51,8 +54,11 @@ mod tests {
     #[test]
     fn update_config_is_valid() {
         CONFIG.validate().unwrap();
+        assert_eq!(CONFIG.repository, "stefanpenner/zapfat");
         assert_eq!(CONFIG.current_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(CONFIG.slug, "zapfast");
+        assert_eq!(CONFIG.mac_target, MacTarget::Arm64Only);
+        assert!(CONFIG.publisher_key.is_none());
     }
 
     #[test]

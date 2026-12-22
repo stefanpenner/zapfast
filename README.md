@@ -1,155 +1,136 @@
 <p align="center">
-  <img src="docs/assets/images/logo.svg" alt="ZapFast logo" width="88" height="88">
+  <img src="docs/assets/images/logo.svg" alt="ZapFat logo" width="88" height="88">
 </p>
 
-<h1 align="center">ZapFast</h1>
+<h1 align="center">ZapFat</h1>
 
-<p align="center"><strong>WhatsApp, native and fast.</strong><br>A lightweight WhatsApp app for Linux, macOS, and Windows.</p>
+<p align="center"><strong>Apple Silicon–tuned fork of <a href="https://github.com/crmne/zapfast">ZapFast</a>.</strong><br>A fast, native WhatsApp client for macOS (Apple Silicon) built with Rust, egui, and macOS native media APIs.</p>
 
 <p align="center">
-  <a href="https://zapfast.rocks/download/"><strong>Download</strong></a> ·
-  <a href="https://zapfast.rocks/getting-started/">Getting started</a> ·
-  <a href="https://zapfast.rocks/using-zapfast/">User guide</a> ·
-  <a href="CONTRIBUTING.md">Contribute</a>
+  <a href="https://github.com/stefanpenner/zapfat/releases/latest"><strong>Download (.dmg)</strong></a> ·
+  <a href="#install-on-apple-silicon-macos">Install</a> ·
+  <a href="#what-zapfat-adds">What's added</a> ·
+  <a href="docs/RELEASING-ZAPFAT.md">Releasing</a> ·
+  <a href="https://github.com/crmne/zapfast">Upstream ZapFast</a>
 </p>
 
 <p align="center">
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built_with-Rust-00a884" alt="Built with Rust"></a>
-  <a href="https://zapfast.rocks/download/"><img src="https://img.shields.io/badge/Linux_%C2%B7_macOS_%C2%B7_Windows-24292f" alt="Linux, macOS, and Windows"></a>
+  <a href="https://github.com/stefanpenner/zapfat/releases/latest"><img src="https://img.shields.io/badge/macOS-Apple_Silicon_(arm64)-24292f" alt="macOS Apple Silicon"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-00a884" alt="MIT license"></a>
 </p>
 
-ZapFast is a WhatsApp client written in Rust with
-[egui](https://www.egui.rs) and [fastframe](https://fastframe.dev), the
-framework behind a family of native desktop apps. It links to your phone as a
-companion device through
-[whatsapp-rust](https://github.com/oxidezap/whatsapp-rust) and has no browser
-engine. In our Linux test it opens in under a second and uses about 200 MB of
-idle RAM, against 1.13 GB for WhatsApp Web.
-[See the measurements](https://zapfast.rocks/benchmarks/).
-
-The interface is available in English, Chinese (Simplified and Traditional),
-Dutch, French, German, Indonesian, Italian, Javanese, Polish, Portuguese
-(Brazil and Portugal), Russian, Spanish, Sundanese, and Turkish.
+**Drop-in replacement for upstream ZapFast:** ZapFat keeps the `ZapFast.app`
+bundle name and `me.paolino.fastsapp` bundle identifier so your existing linked
+WhatsApp accounts, encrypted local archive, settings, and macOS Keychain key
+carry over automatically with no QR re-linking. In-app updates check
+[`stefanpenner/zapfat`](https://github.com/stefanpenner/zapfat/releases)
+instead of upstream so you never accidentally overwrite ZapFat.
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshot-light.png">
-  <img src="docs/screenshot.png" alt="ZapFast showing a conversation with an attachment, voice messages, reactions, a quoted reply, and a link preview">
+  <img src="docs/screenshot.png" alt="ZapFat showing a conversation with an attachment, voice messages, reactions, a quoted reply, and a link preview">
 </picture>
 
-<details>
-<summary><strong>Watch ZapFast in action</strong></summary>
+## What ZapFat adds
 
-https://github.com/user-attachments/assets/2bf86b54-45fc-4add-8de7-c426c3cdad9b
+Everything from [upstream ZapFast](https://github.com/crmne/zapfast), plus Apple
+Silicon performance and native macOS craft:
 
-</details>
-
-[Features](#your-chats-on-your-desktop) · [Install](#install) · [Link your phone](#link-your-phone) · [Help](#guides-and-help)
-
-## Your chats, on your desktop
-
-| Feature | What you can do |
+| Area | Improvements |
 |---|---|
-| **Messages** | Send formatted text, replies, edits, reactions, forwards, pictures, files, stickers, GIFs, polls, and voice messages. |
-| **Media in the chat** | Play voice messages, videos, round video messages, GIFs, and animated stickers in place. |
-| **Your history** | Keep your chats in an encrypted archive on this computer, fetch older messages from your phone as you scroll, and export locally saved chat history as text or a ZIP with downloaded attachments. |
-| **Several numbers** | Link more than one WhatsApp number and switch between them in one window. |
-| **Desktop controls** | Use keyboard shortcuts, select and copy text across messages, and stay linked in the tray with notifications. |
-| **Themes** | Choose light, dark, system appearance, or custom colours. On Omarchy, follow your desktop theme. |
-| **Privacy** | Hide locked chats behind a code, or the whole window behind an app lock. Nothing goes to a server of ours. |
+| **Navigation & search** | `Cmd+P` fuzzy Quick-Switcher, `Ctrl+Tab` MRU chat cycling, **Return to spot** jump stack (`Escape` to return), and an instant SQLite **FTS5 trigram** message search index. |
+| **Apple Silicon media** | Hardware **VideoToolbox** H.264/HEVC video decoding & outgoing `hvc1` thumbnails, **ImageIO** DCT fast-lane gallery thumbnails, **HTTP/2** async media downloads, and parallel image decode pools. |
+| **macOS native craft** | **HDR/EDR** wide-gamut photo rendering (`moxcms`), **Live Text OCR** text selection on photos, native **Share Sheet**, drag-out to Finder/apps, **Quick Look** preview, Trackpad **haptics**, PDF thumbnails, and **on-device Apple Speech** voice message transcription. |
+| **Smooth browsing** | Seamless infinite chat transcript & gallery scrolling, zero-flash avatar updates/resizing, single-texture animation reuse, `O(1)` conversation scroll hot path, and immediate **macOS sleep/wake** reconnect. |
 
-## Install
+## Install on Apple Silicon macOS
 
-On Linux and macOS, run:
+### Option 1: Download the signed & notarized `.dmg` (recommended)
+
+1. Download the latest `zapfast-v*-macos-arm64.dmg` from
+   **[GitHub Releases](https://github.com/stefanpenner/zapfat/releases/latest)**.
+2. Open the `.dmg` and drag **ZapFast.app** into **Applications** (replacing
+   any existing copy if you already use upstream ZapFast).
+3. Launch **ZapFast**. Future releases update automatically from
+   `stefanpenner/zapfat`.
+
+You can also install or upgrade to the latest published `.dmg` from the terminal:
 
 ```sh
-curl -fsSL https://zapfast.rocks/install | sh
+curl -fsSL https://raw.githubusercontent.com/stefanpenner/zapfat/main/scripts/install-macos.sh | bash -s -- --from-release
 ```
 
-On Linux it adds Plenty's signed package repository and installs ZapFast,
-so it updates with your system; on a Mac it uses Homebrew. On Windows, run
-the installer from the [Download page](https://zapfast.rocks/download/#windows).
-If none of that fits, the Download page has
-[every other way to install](https://zapfast.rocks/download/#if-the-installer-doesnt-work),
-and [Getting started](https://zapfast.rocks/getting-started/) shows how to
-build from source.
+### Option 2: Build and install from source (one command)
+
+Requires macOS on Apple Silicon (`arm64`), Xcode Command Line Tools
+(`xcode-select --install`), and Rust (`rustup`, stable 1.98+):
+
+```sh
+git clone https://github.com/stefanpenner/zapfat.git
+cd zapfat
+./scripts/install-macos.sh --relaunch
+```
+
+`scripts/install-macos.sh` compiles the `--release --locked` binary, packages
+`ZapFast.app` with `packaging/macos/bundle.sh` (including icons, notification
+sounds, and macOS Microphone / Camera / Speech Recognition entitlements), and
+installs it into `/Applications/ZapFast.app`.
+
+> **Tip for frequent source rebuilds:** By default, `bundle.sh` ad-hoc signs
+> the app (`--sign -`), which changes its code signature hash on each rebuild
+> and can cause macOS to re-prompt for Keychain / Mic / Camera / Speech access.
+> Pass a stable certificate name (a Developer ID or a local self-signed code
+> signing certificate from Keychain Access) to keep permissions sticky across
+> rebuilds:
+>
+> ```sh
+> CODESIGN_IDENTITY="Your Signing Cert" ./scripts/install-macos.sh --relaunch
+> ```
+
+### Looking for Linux, Windows, or Intel macOS?
+
+Use [upstream ZapFast](https://zapfast.rocks/download/). Improvements from
+ZapFat that apply cross-platform are regularly upstreamed as PRs to
+[`crmne/zapfast`](https://github.com/crmne/zapfast).
 
 ## Link your phone
 
-1. Open ZapFast. It shows a QR code.
+If you are installing fresh (not upgrading an existing ZapFast install):
+
+1. Open **ZapFast**. It shows a QR code.
 2. On your phone, open WhatsApp, then **Settings**, **Linked devices**,
-   **Link a device**, and scan the code. Or click **Link with phone number**
-   and enter the eight-character code on your phone.
-3. Your recent chats arrive from the phone. Older messages follow as you
-   scroll up.
+   **Link a device**, and scan the code (or click **Link with phone number**).
+3. Recent chats arrive from your phone; older history fetches automatically as
+   you scroll up.
 
-The link survives restarts, and your phone does not need to stay online to
-read what ZapFast has already stored. See
-[Getting started](https://zapfast.rocks/getting-started/) for the full
-walkthrough and [How it links](https://zapfast.rocks/how-it-links/) for the
-details.
+See the upstream [ZapFast user guide](https://zapfast.rocks/using-zapfast/) for
+full documentation on linking, privacy, themes, and shortcuts.
 
-## Guides and help
+## Development & releasing
 
-The complete guide lives at **[zapfast.rocks](https://zapfast.rocks/)**.
-
-| You want to… | Read |
-|---|---|
-| Know what ZapFast does and does not do yet | [What is ZapFast?](https://zapfast.rocks/what-is-zapfast/) |
-| Link your phone or build from source | [Getting started](https://zapfast.rocks/getting-started/) |
-| Learn messages, stickers, polls, and shortcuts | [Using ZapFast](https://zapfast.rocks/using-zapfast/) |
-| Find settings, stored files, encryption, the app lock, and updates | [Settings and files](https://zapfast.rocks/settings-and-files/) |
-| Make your own theme | [Making a theme](https://zapfast.rocks/themes/) |
-| Understand what stays on this computer | [How it links](https://zapfast.rocks/how-it-links/) |
-| Understand account risk | [Account safety](https://zapfast.rocks/what-is-zapfast/#account-safety) |
-| Report a bug or propose a feature | Read [Contributing](CONTRIBUTING.md), then use the [issue forms](https://github.com/crmne/zapfast/issues/new/choose). |
-
-## Contributing
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening an issue or pull
-request. To look at the interface without a WhatsApp account, run:
-
-```sh
-cargo run --features demo -- --demo
-```
-
-[AGENTS.md](AGENTS.md) describes the architecture, [DEMO.md](DEMO.md) the
-demo pages, screenshots, and recorded tours, and
-[PACKAGING.md](PACKAGING.md) releases and packages.
-
-Native notifications use Fastframe on Linux, macOS and Windows. ZapFast keeps
-its account/chat routing, privacy settings, notification limits and sound
-previews. Clicks open the announced message; reading a chat withdraws its
-tracked notifications. OS permissions and notification presentation still apply.
-
-
-## More native apps
-
-**Want Spotify just as fast and native?** [Spotifast](https://spotifast.rocks)
-is ZapFast's sibling. Both are built on
-[fastframe](https://fastframe.dev).
+- Run the demo without linking a WhatsApp account:
+  ```sh
+  cargo run --features demo -- --demo
+  ```
+- See [docs/RELEASING-ZAPFAT.md](docs/RELEASING-ZAPFAT.md) for Apple Developer
+  ID signing/notarization setup and cutting signed releases on
+  `stefanpenner/zapfat`.
+- See [AGENTS.md](AGENTS.md) for architecture notes and [DEMO.md](DEMO.md) for
+  the demo harness.
 
 ## Acknowledgements
 
-ZapFast uses [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust),
-[egui](https://www.egui.rs), [fastframe](https://fastframe.dev), the
-[Inter](https://rsms.me/inter/) typeface and Noto Color Emoji (OFL), and
-[Lucide](https://lucide.dev) icons (ISC), also used for the chat wallpaper
-doodles. The notification sounds are [Pidgin](https://pidgin.im)'s, under the
-GPL-2.0 (see `assets/sounds/`).
+ZapFat is built directly on **[ZapFast](https://github.com/crmne/zapfast)** by
+Carmine Paolino, using [whatsapp-rust](https://github.com/oxidezap/whatsapp-rust),
+[egui](https://www.egui.rs), [fastframe](https://fastframe.dev),
+[Inter](https://rsms.me/inter/), Noto Color Emoji (OFL),
+[Lucide](https://lucide.dev) icons (ISC), and [Pidgin](https://pidgin.im)
+notification sounds (GPL-2.0, see `assets/sounds/`).
 
-ZapFast is an unofficial client and is not affiliated with WhatsApp or Meta.
+ZapFat is an unofficial client and is not affiliated with WhatsApp or Meta.
 Using an unofficial client may be against WhatsApp's terms of service and
 could get an account suspended. Use it at your own risk. WhatsApp is a
 trademark of WhatsApp LLC.
 
 Licensed under the [MIT License](LICENSE).
-
-## Star history
-
-<a href="https://www.star-history.com/?repos=crmne%2Fzapfast&amp;type=date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=crmne/zapfast&amp;type=date&amp;theme=dark">
-    <img alt="ZapFast GitHub stars over time" src="https://api.star-history.com/chart?repos=crmne/zapfast&amp;type=date">
-  </picture>
-</a>
