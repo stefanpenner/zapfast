@@ -7,7 +7,7 @@
 <p align="center"><strong>Apple Silicon–tuned fork of <a href="https://github.com/crmne/zapfast">ZapFast</a>.</strong><br>A fast, native WhatsApp client for macOS (Apple Silicon) built with Rust, egui, and macOS native media APIs.</p>
 
 <p align="center">
-  <a href="https://github.com/stefanpenner/zapfat/releases/latest"><strong>Download (.dmg)</strong></a> ·
+  <a href="https://github.com/stefanpenner/zapfast/releases/latest"><strong>Download (.dmg)</strong></a> ·
   <a href="#install-on-apple-silicon-macos">Install</a> ·
   <a href="#what-zapfat-adds">What's added</a> ·
   <a href="docs/RELEASING-ZAPFAT.md">Releasing</a> ·
@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/Built_with-Rust-00a884" alt="Built with Rust"></a>
-  <a href="https://github.com/stefanpenner/zapfat/releases/latest"><img src="https://img.shields.io/badge/macOS-Apple_Silicon_(arm64)-24292f" alt="macOS Apple Silicon"></a>
+  <a href="https://github.com/stefanpenner/zapfast/releases/latest"><img src="https://img.shields.io/badge/macOS-Apple_Silicon_(arm64)-24292f" alt="macOS Apple Silicon"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-00a884" alt="MIT license"></a>
 </p>
 
@@ -24,7 +24,7 @@
 bundle name and `me.paolino.fastsapp` bundle identifier so your existing linked
 WhatsApp accounts, encrypted local archive, settings, and macOS Keychain key
 carry over automatically with no QR re-linking. In-app updates check
-[`stefanpenner/zapfat`](https://github.com/stefanpenner/zapfat/releases)
+[`stefanpenner/zapfast`](https://github.com/stefanpenner/zapfast/releases)
 instead of upstream so you never accidentally overwrite ZapFat.
 
 <picture>
@@ -49,16 +49,16 @@ Silicon performance and native macOS craft:
 ### Option 1: Download the signed & notarized `.dmg` (recommended)
 
 1. Download the latest `zapfast-v*-macos-arm64.dmg` from
-   **[GitHub Releases](https://github.com/stefanpenner/zapfat/releases/latest)**.
+   **[GitHub Releases](https://github.com/stefanpenner/zapfast/releases/latest)**.
 2. Open the `.dmg` and drag **ZapFast.app** into **Applications** (replacing
    any existing copy if you already use upstream ZapFast).
 3. Launch **ZapFast**. Future releases update automatically from
-   `stefanpenner/zapfat`.
+   `stefanpenner/zapfast`.
 
 You can also install or upgrade to the latest published `.dmg` from the terminal:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/stefanpenner/zapfat/main/scripts/install-macos.sh | bash -s -- --from-release
+curl -fsSL https://raw.githubusercontent.com/stefanpenner/zapfast/main/scripts/install-macos.sh | bash -s -- --from-release
 ```
 
 ### Option 2: Build and install from source (one command)
@@ -67,8 +67,8 @@ Requires macOS on Apple Silicon (`arm64`), Xcode Command Line Tools
 (`xcode-select --install`), and Rust (`rustup`, stable 1.98+):
 
 ```sh
-git clone https://github.com/stefanpenner/zapfat.git
-cd zapfat
+git clone https://github.com/stefanpenner/zapfast.git
+cd zapfast
 ./scripts/install-macos.sh --relaunch
 ```
 
@@ -115,7 +115,7 @@ full documentation on linking, privacy, themes, and shortcuts.
   ```
 - See [docs/RELEASING-ZAPFAT.md](docs/RELEASING-ZAPFAT.md) for Apple Developer
   ID signing/notarization setup and cutting signed releases on
-  `stefanpenner/zapfat`.
+  `stefanpenner/zapfast`.
 - See [AGENTS.md](AGENTS.md) for architecture notes and [DEMO.md](DEMO.md) for
   the demo harness.
 

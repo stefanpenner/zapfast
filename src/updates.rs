@@ -11,7 +11,7 @@ pub use fastframe_update::{
 };
 use fastframe_update::{MacConfig, MacTarget, ReqwestTransport, UpdateConfig};
 
-/// ZapFat's releases on `stefanpenner/zapfat`, keeping ZapFast's drop-in
+/// ZapFat's releases on `stefanpenner/zapfast`, keeping ZapFast's drop-in
 /// macOS bundle identity (`ZapFast.app` / `me.paolino.fastsapp`) so existing
 /// ZapFast archives and Keychain entries carry over without re-linking.
 pub const CONFIG: UpdateConfig = UpdateConfig {
@@ -26,11 +26,11 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
     },
     mac_target: MacTarget::Arm64Only,
     // Verify downloaded releases against `checksums.txt` served from
-    // `stefanpenner/zapfat` GitHub Releases (never upstream's signing keys).
+    // `stefanpenner/zapfast` GitHub Releases (never upstream's signing keys).
     publisher_key: None,
     additional_publisher_keys: &[],
     ..UpdateConfig::new(
-        "stefanpenner/zapfat",
+        "stefanpenner/zapfast",
         "ZapFast",
         "zapfast",
         env!("CARGO_PKG_VERSION"),
@@ -54,7 +54,7 @@ mod tests {
     #[test]
     fn update_config_is_valid() {
         CONFIG.validate().unwrap();
-        assert_eq!(CONFIG.repository, "stefanpenner/zapfat");
+        assert_eq!(CONFIG.repository, "stefanpenner/zapfast");
         assert_eq!(CONFIG.current_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(CONFIG.slug, "zapfast");
         assert_eq!(CONFIG.mac_target, MacTarget::Arm64Only);

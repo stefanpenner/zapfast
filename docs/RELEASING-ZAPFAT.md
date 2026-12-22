@@ -1,7 +1,7 @@
 # Releasing ZapFat (macOS Apple Silicon)
 
 ZapFat publishes signed, notarized Apple Silicon (`.dmg`) releases on
-[`stefanpenner/zapfat`](https://github.com/stefanpenner/zapfat/releases) via
+[`stefanpenner/zapfast`](https://github.com/stefanpenner/zapfast/releases) via
 [`.github/workflows/release.yml`](../.github/workflows/release.yml).
 
 Each release publishes two assets expected by `fastframe-update` (`MacTarget::Arm64Only`):
@@ -11,7 +11,7 @@ Each release publishes two assets expected by `fastframe-update` (`MacTarget::Ar
 
 ## One-time Apple Developer ID setup
 
-Add these six repository secrets in **Settings → Secrets and variables → Actions** on `stefanpenner/zapfat`:
+Add these six repository secrets in **Settings → Secrets and variables → Actions** on `stefanpenner/zapfast`:
 
 | Secret | Value |
 |---|---|
@@ -30,10 +30,10 @@ Add these six repository secrets in **Settings → Secrets and variables → Act
 
 ```sh
 # 1. Bump version in Cargo.toml (and Cargo.lock via `cargo check --offline`), commit to local/combined
-# 2. Push branch and tag to zapfat
-git push zapfat local/combined:main
+# 2. Push branch and tag to origin / fork (stefanpenner/zapfast)
+git push fork local/combined:main
 git tag v0.22.2 local/combined
-git push zapfat v0.22.2
+git push fork v0.22.2
 ```
 
 GitHub Actions will:

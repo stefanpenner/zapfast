@@ -10,13 +10,13 @@
 # Optional environment variables:
 #   CODESIGN_IDENTITY   Signing identity passed to packaging/macos/bundle.sh (keeps
 #                       macOS Keychain/Mic/Camera/Speech permissions stable across rebuilds).
-#   ZAPFAT_REPO         GitHub repo for --from-release (default: stefanpenner/zapfat).
+#   ZAPFAT_REPO         GitHub repo for --from-release (default: stefanpenner/zapfast).
 set -euo pipefail
 
 DEST="/Applications/ZapFast.app"
 FROM_RELEASE=0
 RELAUNCH=0
-REPO="${ZAPFAT_REPO:-stefanpenner/zapfat}"
+REPO="${ZAPFAT_REPO:-stefanpenner/zapfast}"
 
 usage() {
     cat <<'EOF'

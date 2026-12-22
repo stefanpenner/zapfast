@@ -5,8 +5,8 @@ edition = "2024"
 rust-version = "1.98"
 license = "MIT"
 description = "Apple Silicon-tuned fork of ZapFast, a native WhatsApp client built with Rust and egui"
-homepage = "https://github.com/stefanpenner/zapfat"
-repository = "https://github.com/stefanpenner/zapfat"
+homepage = "https://github.com/stefanpenner/zapfast"
+repository = "https://github.com/stefanpenner/zapfast"
 keywords = ["whatsapp", "chat", "egui", "messaging"]
 categories = ["gui"]
 
