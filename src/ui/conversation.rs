@@ -2928,6 +2928,11 @@ struct View<'a> {
     /// Resolves mention names without replacing our name with "You".
     mention_names: &'a dyn Fn(&str) -> String,
     avatars: &'a HashMap<String, Option<PathBuf>>,
+    /// Pictures already asked for and not yet answered.
+    avatar_requests: &'a HashSet<String>,
+    /// Pictures the laid-out rows need and nobody has asked for, to ask for
+    /// after drawing. `None` outside the conversation, which asks nothing.
+    avatar_misses: Option<&'a std::cell::RefCell<Vec<String>>>,
     contacts: &'a HashMap<String, crate::model::Contact>,
     now: i64,
     /// Animate media only while this window is active.
@@ -2941,6 +2946,24 @@ struct View<'a> {
     copy_rows: Option<&'a std::sync::Mutex<Vec<crate::transcript::Row>>>,
     /// How far this chat's downloading attachments have got, by message.
     download_progress: Option<&'a HashMap<String, u8>>,
+}
+
+impl View<'_> {
+    /// The remembered picture of `id`, noting one that is still to be asked for.
+    fn avatar(&self, id: &str) -> Option<&Path> {
+        if let Some(picture) = self.avatars.get(id) {
+            return picture.as_deref();
+        }
+        if let Some(misses) = self.avatar_misses
+            && !self.avatar_requests.contains(id)
+        {
+            let mut misses = misses.borrow_mut();
+            if !misses.iter().any(|seen| seen == id) {
+                misses.push(id.to_owned());
+            }
+        }
+        None
+    }
 }
 
 /// How far `message`'s attachment download has got, once the worker has said.
@@ -3335,38 +3358,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         .or(starts.last().copied());
     let cursor_id = cursor.map(|index| conversation.messages[index].id.clone());
     let typing = app.typing_in(&chat.id);
-    let mut avatars = HashMap::new();
-    let mut senders = HashSet::new();
-    if shows_sender_pictures(chat) {
-        senders.extend(
-            conversation
-                .messages
-                .iter()
-                .filter(|message| !message.from_me)
-                .map(|message| message.sender.clone()),
-        );
-        // A typing participant may not have a visible message.
-        senders.extend(typing.iter().map(|(id, _, _)| id.clone()));
-    }
-    // Reaction-only participants and our own picture appear in the popup in
-    // direct chats too, where message-sender avatars are not drawn.
-    senders.extend(
-        conversation
-            .messages
-            .iter()
-            .flat_map(|message| &message.reactions)
-            .map(|reaction| {
-                if reaction.from_me {
-                    app.me.clone().unwrap_or_else(|| reaction.sender.clone())
-                } else {
-                    reaction.sender.clone()
-                }
-            }),
-    );
-    for sender in senders {
-        let picture = app.avatar(&sender);
-        avatars.insert(sender, picture);
-    }
+    let avatar_misses = std::cell::RefCell::new(Vec::new());
     let names_or = |id: &str, hint: Option<&str>| app.display_name_or(id, hint);
     let mention_names = |id: &str| app.mention_name(id);
     let keyboard_navigation = std::cell::Cell::new(false);
@@ -3415,7 +3407,9 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         keyboard_navigation: &keyboard_navigation,
         names_or: &names_or,
         mention_names: &mention_names,
-        avatars: &avatars,
+        avatars: &app.avatars,
+        avatar_requests: &app.avatar_requests,
+        avatar_misses: Some(&avatar_misses),
         contacts: &app.contacts,
         now: crate::util::now(),
         animate: app.window_focused,
@@ -4649,6 +4643,9 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                 ui.ctx().request_repaint();
             }
         });
+    for sender in avatar_misses.into_inner() {
+        app.avatar(&sender);
+    }
     app.scroll_route
         .place(crate::app::ScrollPane::Messages, output.inner_rect);
     ui.ctx().data_mut(|data| match text_selection {
@@ -5161,7 +5158,7 @@ fn typing_bubble(ui: &mut egui::Ui, view: &View<'_>, typers: &[(String, String, 
                         avatar,
                         name.trim_start_matches('~'),
                         id,
-                        view.avatars.get(id).and_then(|picture| picture.as_deref()),
+                        view.avatar(id),
                     );
                 }
             }
@@ -5652,6 +5649,9 @@ fn bubble(
                     {
                         actions.push(sender_info_action(message));
                     }
+                    // Every laid-out row asks, so the rows ahead of the view
+                    // have their pictures when they scroll in.
+                    let picture = view.avatar(&message.sender);
                     if ui.is_rect_visible(rect) {
                         let name = (view.names_or)(&message.sender, message.sender_name.as_deref());
                         widgets::paint_avatar(
@@ -5660,9 +5660,7 @@ fn bubble(
                             rect,
                             name.trim_start_matches('~'),
                             &message.sender,
-                            view.avatars
-                                .get(&message.sender)
-                                .and_then(|picture| picture.as_deref()),
+                            picture,
                         );
                     }
                 });
@@ -7910,6 +7908,14 @@ fn reactions(ui: &mut egui::Ui, view: &View<'_>, message: &Message, actions: &mu
         bubble_id(&message.chat, &message.id).with("reactions"),
         Sense::click(),
     );
+    // Asked here so the popup has them when it opens.
+    for reaction in &message.reactions {
+        let id = match view.me {
+            Some(me) if reaction.from_me => me,
+            _ => &reaction.sender,
+        };
+        view.avatar(id);
+    }
     if ui.is_rect_visible(rect) {
         let mut shadow = palette.bubble_shadow();
         shadow.color = shadow.color.gamma_multiply(0.6);
@@ -8014,14 +8020,7 @@ fn reactions(ui: &mut egui::Ui, view: &View<'_>, message: &Message, actions: &mu
                                 } else {
                                     &reaction.sender
                                 };
-                                widgets::avatar(
-                                    ui,
-                                    &palette,
-                                    &who,
-                                    id,
-                                    28.0,
-                                    view.avatars.get(id).and_then(|path| path.as_deref()),
-                                );
+                                widgets::avatar(ui, &palette, &who, id, 28.0, view.avatar(id));
                                 if reaction.from_me {
                                     if ui
                                         .add_enabled(
@@ -8309,7 +8308,6 @@ pub(crate) fn list_menu(
         .collect();
     let names_or = |id: &str, hint: Option<&str>| app.display_name_or(id, hint);
     let mention_names = |id: &str| app.mention_name(id);
-    let avatars = HashMap::new();
     let keyboard_navigation = std::cell::Cell::new(false);
     let view = View {
         palette: app.palette,
@@ -8330,7 +8328,9 @@ pub(crate) fn list_menu(
         keyboard_navigation: &keyboard_navigation,
         names_or: &names_or,
         mention_names: &mention_names,
-        avatars: &avatars,
+        avatars: &app.avatars,
+        avatar_requests: &app.avatar_requests,
+        avatar_misses: None,
         contacts: &app.contacts,
         now: crate::util::now(),
         // A row drawn outside the conversation holds still.
@@ -15992,7 +15992,6 @@ END:VCARD"
         let chat = Chat::new("1@s.whatsapp.net".into(), "Ada".into());
         let names_or = |id: &str, hint: Option<&str>| app.display_name_or(id, hint);
         let mention_names = |id: &str| app.mention_name(id);
-        let avatars = HashMap::new();
         let keyboard_navigation = std::cell::Cell::new(false);
         let view = View {
             palette: Palette::dark(),
@@ -16012,7 +16011,9 @@ END:VCARD"
             keyboard_navigation: &keyboard_navigation,
             names_or: &names_or,
             mention_names: &mention_names,
-            avatars: &avatars,
+            avatars: &app.avatars,
+            avatar_requests: &app.avatar_requests,
+            avatar_misses: None,
             contacts: &app.contacts,
             now: 0,
             animate: false,
@@ -16504,6 +16505,85 @@ END:VCARD"
         };
         assert!(offers("pregnant", "🤰"));
         assert!(offers("thumbsup", "👍"));
+    }
+
+    /// A row's pictures are asked for while it is still above the view, so
+    /// they are ready when it scrolls in. Rows far from the view ask nothing.
+    #[test]
+    fn pictures_are_asked_for_some_rows_ahead_of_the_view() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut app, _events) = App::headless(
+            crate::paths::AppDirs::under(directory.path()),
+            crate::settings::Settings::default(),
+        );
+        let group = "120363000000000000@g.us";
+        let chat = Chat::new(group.into(), "Team".into());
+        let sender = |name: &str| format!("{name}@s.whatsapp.net");
+        let rows: Vec<Message> = (0..200)
+            .map(|index| {
+                let id = format!("m-{index}");
+                let mut row = album_picture(&id, None, "");
+                row.chat = group.into();
+                row.from_me = false;
+                row.sender = sender(match index {
+                    100 => "far",
+                    185 => "ahead",
+                    199 => "shown",
+                    _ => "other",
+                });
+                row.content = Content::text(format!("Message number {index}"));
+                row.timestamp = 1_700_000_000 + index * 60;
+                if index == 184 {
+                    row.reactions = vec![crate::model::Reaction {
+                        emoji: "👍".into(),
+                        sender: sender("reactor"),
+                        from_me: false,
+                    }];
+                }
+                row
+            })
+            .collect();
+        app.conversations.insert(
+            group.into(),
+            Conversation {
+                messages: rows,
+                complete: true,
+                requested: true,
+                phone_exhausted: true,
+                ..Default::default()
+            },
+        );
+        app.scroll_to_bottom = true;
+
+        let ctx = egui::Context::default();
+        let view = Rect::from_min_size(pos2(0.0, 0.0), vec2(600.0, 400.0));
+        let draw = |app: &mut App| {
+            let input = egui::RawInput {
+                screen_rect: Some(view),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    messages(app, ui, &chat, 0.0);
+                });
+            });
+            output.textures_delta.clear();
+        };
+        for _ in 0..3 {
+            draw(&mut app);
+        }
+        app.avatar_requests.clear();
+        draw(&mut app);
+
+        // The row asked for ahead has not been on screen yet.
+        let row = ctx
+            .data(|data| data.get_temp::<Rect>(bubble_id(group, "m-185").with("rect")))
+            .expect("the row ahead is laid out");
+        assert!(row.bottom() < view.top(), "{row:?} is on screen");
+        for name in ["shown", "ahead", "reactor"] {
+            assert!(app.avatar_requests.contains(&sender(name)), "{name}");
+        }
+        assert!(!app.avatar_requests.contains(&sender("far")));
     }
 }
 
@@ -17028,6 +17108,8 @@ mod reaction_tests {
             names_or: &names_or,
             mention_names: &mention_names,
             avatars: &avatars,
+            avatar_requests: &app.avatar_requests,
+            avatar_misses: None,
             contacts: &app.contacts,
             now: 0,
             animate: false,
