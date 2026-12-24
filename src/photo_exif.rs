@@ -1470,7 +1470,8 @@ mod macos_imageio {
 
     impl CfRef {
         fn new(ptr: *mut c_void) -> Option<Self> {
-            (!ptr.is_null()).then_some(Self(ptr))
+            // Not `then_some`: it would build `Self(NULL)` and drop it.
+            if ptr.is_null() { None } else { Some(Self(ptr)) }
         }
 
         fn as_ptr(&self) -> *mut c_void {
@@ -2161,6 +2162,22 @@ mod tests {
             format_exif_datetime("2025:12:20 21:11:04", false).as_deref(),
             Some("Dec 20, 2025 · 21:11")
         );
+    }
+
+    /// ImageIO answers null for these, and `CFRelease(NULL)` ends the process.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_imageio_answers_none_for_an_unreadable_picture() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            macos_imageio::read_via_imageio(&dir.path().join("missing.jpg"), None),
+            None
+        );
+        for (name, bytes) in [("empty.jpg", &b""[..]), ("broken.jpg", b"not a picture")] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).expect("writes the file");
+            assert_eq!(macos_imageio::read_via_imageio(&path, None), None, "{name}");
+        }
     }
 
     #[cfg(target_os = "macos")]
