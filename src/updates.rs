@@ -1,15 +1,33 @@
 //! Self-update from GitHub releases, through fastframe-update.
 //!
 //! The crate checks for a newer release, refuses package-managed copies,
-//! downloads and verifies the update against the publisher signature, and
+//! downloads and verifies the update against the release's checksums, and
 //! hands it to a helper that installs it and rolls back if it does not start.
-//! ZapFast keeps its names, its key, its proxy and its interface.
+//! ZapFast keeps its names, its proxy and its interface.
 
 pub use fastframe_update::{
-    CHECK_INTERVAL, DownloadState, Installation, Kind, Prepared, Release, Source, Unsupported,
-    Updater,
+    DownloadState, Installation, Kind, Prepared, Release, Source, Unsupported, Updater,
 };
 use fastframe_update::{MacConfig, MacTarget, ReqwestTransport, UpdateConfig};
+
+/// How long to wait between automatic checks. Each one is a single request, and
+/// GitHub allows an address 60 an hour, so this leaves room for several
+/// computers behind one address.
+pub const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+/// How the last check for a newer release went. A release it found is
+/// `App::update`, which outlives later checks.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum CheckState {
+    /// No check has finished since ZapFast started.
+    #[default]
+    Unchecked,
+    Checking,
+    /// GitHub answered.
+    Checked,
+    /// GitHub could not be asked, and why.
+    Failed(String),
+}
 
 /// This fork's releases on `stefanpenner/zapfast`, keeping ZapFast's drop-in
 /// macOS bundle identity (`ZapFast.app` / `me.paolino.fastsapp`) so existing

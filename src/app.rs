@@ -1124,6 +1124,7 @@ pub struct App {
     events_hidden: bool,
     /// A newer release than this build, once GitHub has said so.
     pub update: Option<crate::updates::Release>,
+    pub update_check: crate::updates::CheckState,
     last_update_check: Option<Instant>,
     pub show_update: bool,
     pub update_download: crate::updates::DownloadState,
@@ -2136,6 +2137,7 @@ impl App {
             deferred_account_actions: Vec::new(),
             events_hidden: false,
             update: None,
+            update_check: crate::updates::CheckState::default(),
             last_update_check: None,
             show_update: false,
             update_download: Default::default(),
@@ -6191,19 +6193,24 @@ impl App {
                     }
                 }
             }
-            Event::UpdateAvailable { version, url } => {
-                let notice = crate::updates::Release {
-                    version,
-                    url,
-                    published_at: None,
-                };
-                if self.update.as_ref() != Some(&notice) {
-                    self.toast(
-                        crate::i18n::gettext(self.locale, "ZapFast {} is available")
-                            .replace("{}", &notice.version),
-                    );
+            Event::UpdateChecked(Ok(found)) => {
+                self.update_check = crate::updates::CheckState::Checked;
+                if let Some(release) = found {
+                    let known = self
+                        .update
+                        .as_ref()
+                        .is_some_and(|known| known.version == release.version);
+                    if !known {
+                        self.toast(
+                            crate::i18n::gettext(self.locale, "ZapFast {} is available")
+                                .replace("{}", &release.version),
+                        );
+                    }
+                    self.update = Some(release);
                 }
-                self.update = Some(notice);
+            }
+            Event::UpdateChecked(Err(error)) => {
+                self.update_check = crate::updates::CheckState::Failed(error);
             }
             Event::UpdateSupport(result) => {
                 self.update_support = Some(result);
@@ -8661,14 +8668,16 @@ impl App {
         self.toasts.retain(|toast| {
             toast.kind == ToastKind::Error || toast.created.elapsed() < INFO_TOAST_LIFETIME
         });
-        if self.settings.check_for_updates
-            && !self.backend.is_offline()
-            && self
-                .last_update_check
-                .is_none_or(|at| at.elapsed() >= crate::updates::CHECK_INTERVAL)
-        {
-            self.last_update_check = Some(now);
-            self.backend.send(Command::CheckForUpdates);
+        if self.settings.check_for_updates && !self.backend.is_offline() {
+            let left = self.last_update_check.map_or(Duration::ZERO, |at| {
+                (at + crate::updates::CHECK_INTERVAL).saturating_duration_since(now)
+            });
+            if left.is_zero() {
+                self.check_for_updates(now);
+            } else {
+                // Nothing else may wake an idle window by then.
+                ctx.request_repaint_after(left);
+            }
         }
         self.maybe_download_update();
         if self.settings_dirty && self.last_settings_save.elapsed() > SETTINGS_SAVE_DELAY {
@@ -8708,6 +8717,17 @@ impl App {
                     .any(|row| row.id == *id && row.expires_at > stamp)
             });
         }
+    }
+
+    /// Asks GitHub for a newer release, and starts the wait for the next
+    /// automatic check over.
+    fn check_for_updates(&mut self, now: Instant) {
+        if self.backend.is_offline() {
+            return;
+        }
+        self.last_update_check = Some(now);
+        self.update_check = crate::updates::CheckState::Checking;
+        self.backend.send(Command::CheckForUpdates);
     }
 
     fn inspect_update(&mut self) {
@@ -11878,6 +11898,11 @@ impl App {
                     self.chat_search_month = day;
                 }
                 self.request_chat_search();
+            }
+            Action::CheckForUpdates => {
+                if self.update_check != crate::updates::CheckState::Checking {
+                    self.check_for_updates(Instant::now());
+                }
             }
             Action::ShowUpdate => {
                 self.show_update = self.update.is_some();
@@ -23272,6 +23297,88 @@ mod tests {
             Palette::light(),
             "no picture came: applied anyway"
         );
+    }
+
+    fn update_checks(commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>) -> usize {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|command| matches!(command, Command::CheckForUpdates))
+            .count()
+    }
+
+    /// GitHub is asked at the start and every five minutes, and an idle
+    /// window asks for the repaint that brings the next check.
+    #[test]
+    fn a_newer_release_is_looked_for_every_five_minutes() {
+        let mut app = app();
+        let (backend, mut commands, _events) = Backend::recording_with_events();
+        app.backend = backend;
+        let ctx = egui::Context::default();
+        let tick = |app: &mut App| {
+            ctx.begin_pass(egui::RawInput::default());
+            app.tick(&ctx);
+            let mut output = ctx.end_pass();
+            let delay = fastframe_ui::motion::requested_frame(&ctx, &output).delay;
+            output.textures_delta.clear();
+            delay
+        };
+        tick(&mut app);
+        assert_eq!(update_checks(&mut commands), 1, "asked at the start");
+        // A new context asks for a few passes of its own at first.
+        let delay = (0..4).map(|_| tick(&mut app)).last().flatten();
+        assert_eq!(update_checks(&mut commands), 0, "not asked again yet");
+        let delay = delay.expect("the next check asked for a repaint");
+        assert!(delay <= Duration::from_secs(300), "due in {delay:?}");
+
+        let started = app.last_update_check.unwrap();
+        app.last_update_check = started.checked_sub(Duration::from_secs(301));
+        tick(&mut app);
+        assert_eq!(update_checks(&mut commands), 1, "asked five minutes later");
+
+        app.settings.check_for_updates = false;
+        app.last_update_check = None;
+        tick(&mut app);
+        assert_eq!(update_checks(&mut commands), 0, "never while it is off");
+    }
+
+    /// Check now asks once per answer, even with automatic checks off, and
+    /// each answer says how it went.
+    #[test]
+    fn check_now_asks_once_and_keeps_the_answer() {
+        use crate::updates::{CheckState, Release};
+        let mut app = app();
+        let (backend, mut commands, events) = Backend::recording_with_events();
+        app.backend = backend;
+        app.settings.check_for_updates = false;
+        let ctx = egui::Context::default();
+        app.apply(Action::CheckForUpdates, &ctx);
+        app.apply(Action::CheckForUpdates, &ctx);
+        assert_eq!(update_checks(&mut commands), 1, "one check at a time");
+        assert_eq!(app.update_check, CheckState::Checking);
+        assert!(app.last_update_check.is_some(), "the timer starts over");
+
+        events
+            .send(Event::UpdateChecked(Err("no network".into())))
+            .unwrap();
+        app.handle_events();
+        assert_eq!(app.update_check, CheckState::Failed("no network".into()));
+        assert!(app.toasts.is_empty(), "a failed check does not interrupt");
+
+        let newer = Release {
+            version: "99.0.0".into(),
+            url: "https://example.org/99".into(),
+            published_at: None,
+        };
+        for _ in 0..2 {
+            app.apply(Action::CheckForUpdates, &ctx);
+            assert_eq!(update_checks(&mut commands), 1, "asked again");
+            events
+                .send(Event::UpdateChecked(Ok(Some(newer.clone()))))
+                .unwrap();
+            app.handle_events();
+            assert_eq!(app.update_check, CheckState::Checked);
+            assert_eq!(app.update.as_ref(), Some(&newer));
+            assert_eq!(app.toasts.len(), 1, "a release is announced once");
+        }
     }
 
     #[test]

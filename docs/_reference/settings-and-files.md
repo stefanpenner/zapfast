@@ -270,7 +270,10 @@ Settings opens.
   not bring it back. On macOS this is a login item under System Settings >
   General > Login Items, which macOS may ask you to allow there; inside a
   Flatpak the desktop's background portal asks first.
-- **Check for updates**: ask GitHub once a day whether a newer release exists.
+- **Check for updates**: ask GitHub every 5 minutes whether a newer release
+  exists.
+- **Check for updates now**: **Check now** asks at once, even with automatic
+  checks off, and the line beside it shows the result.
 - **Download updates automatically**: download and verify a new release in the
   background; restarting stays your choice. Package managers and Flatpak update
   ZapFast themselves.
@@ -340,11 +343,11 @@ opens the other.
 
 ## Updates
 
-With **Check for updates** on, ZapFast asks GitHub once a day for a newer
-release. **Update** in the banner downloads and verifies it, and **Restart to
+With **Check for updates** on, ZapFast asks GitHub every 5 minutes for a
+newer release. **Update** in the banner downloads and verifies it, and **Restart to
 update** installs it when convenient. Downloads are checked against the
-release's SHA-256 checksums, whose manifest must carry a valid Ed25519
-publisher signature; a missing or invalid signature stops the update. The
+release's SHA-256 checksums, and a missing or wrong checksum stops the update.
+On macOS, the new app must also be signed by the same developer. The
 updater keeps a backup and restores it if the new version cannot start.
 Release builds also carry GitHub provenance attestations
 (`gh attestation verify FILE -R crmne/zapfast`).
