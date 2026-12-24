@@ -1477,6 +1477,14 @@ fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> ColorImage {
     };
     let scaling = out != planes.size;
     let mut pixels = vec![egui::Color32::BLACK; out_width * out_height];
+    // The two source columns each output column's luma averages, worked out
+    // once rather than on every row.
+    let columns: Vec<(usize, usize)> = (0..out_width)
+        .map(|ox| {
+            let sx = (ox * width / out_width).min(width - 1);
+            (sx, if scaling { (sx + 1).min(width - 1) } else { sx })
+        })
+        .collect();
     for oy in 0..out_height {
         let sy = (oy * height / out_height).min(height - 1);
         let below = if scaling {
@@ -1484,26 +1492,39 @@ fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> ColorImage {
         } else {
             sy
         };
-        let luma = &planes.y[sy * planes.strides.0..];
-        let luma_below = &planes.y[below * planes.strides.0..];
-        let u = &planes.u[sy / 2 * planes.strides.1..];
-        let v = &planes.v[sy / 2 * planes.strides.2..];
-        for ox in 0..out_width {
-            let sx = (ox * width / out_width).min(width - 1);
-            let right = if scaling { (sx + 1).min(width - 1) } else { sx };
-            let y = (u32::from(luma[sx])
-                + u32::from(luma[right])
-                + u32::from(luma_below[sx])
-                + u32::from(luma_below[right])
-                + 2)
-                / 4;
-            let (tx, ty) = match turns {
-                1 => (out_height - 1 - oy, ox),
-                2 => (out_width - 1 - ox, out_height - 1 - oy),
-                3 => (oy, out_width - 1 - ox),
-                _ => (ox, oy),
+        let luma = &planes.y[sy * planes.strides.0..][..width];
+        let luma_below = &planes.y[below * planes.strides.0..][..width];
+        let u = &planes.u[sy / 2 * planes.strides.1..][..width.div_ceil(2)];
+        let v = &planes.v[sy / 2 * planes.strides.2..][..width.div_ceil(2)];
+        let pixel = |&(sx, right): &(usize, usize)| {
+            let y = if scaling {
+                (u32::from(luma[sx])
+                    + u32::from(luma[right])
+                    + u32::from(luma_below[sx])
+                    + u32::from(luma_below[right])
+                    + 2)
+                    / 4
+            } else {
+                u32::from(luma[sx])
             };
-            pixels[ty * turned[0] + tx] = rgb(y as i32, i32::from(u[sx / 2]), i32::from(v[sx / 2]));
+            rgb(y as i32, i32::from(u[sx / 2]), i32::from(v[sx / 2]))
+        };
+        // Where the row's first pixel lands, and the way to the next one.
+        let (mut at, step) = match turns {
+            1 => (out_height - 1 - oy, out_height as isize),
+            2 => ((out_height - oy) * out_width - 1, -1),
+            3 => ((out_width - 1) * out_height + oy, -(out_height as isize)),
+            _ => {
+                let row = &mut pixels[oy * out_width..][..out_width];
+                for (slot, column) in row.iter_mut().zip(&columns) {
+                    *slot = pixel(column);
+                }
+                continue;
+            }
+        };
+        for column in &columns {
+            pixels[at] = pixel(column);
+            at = at.wrapping_add_signed(step);
         }
     }
     ColorImage::new(turned, pixels)
@@ -1547,6 +1568,68 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The loops of [`convert`] give the picture the plain form of it gives:
+    /// every pixel placed and sampled on its own.
+    #[test]
+    fn every_size_and_turn_converts_to_the_same_picture() {
+        let (width, height) = (18, 10);
+        let strides = (24, 12, 12);
+        let y: Vec<u8> = (0..strides.0 * height)
+            .map(|i| (i * 37 % 251) as u8)
+            .collect();
+        let u: Vec<u8> = (0..strides.1 * height / 2)
+            .map(|i| (i * 53 % 241) as u8)
+            .collect();
+        let v: Vec<u8> = (0..strides.2 * height / 2)
+            .map(|i| (i * 71 % 239) as u8)
+            .collect();
+        let planes = Planes {
+            y: &y,
+            u: &u,
+            v: &v,
+            strides,
+            size: (width, height),
+        };
+        for (out_width, out_height) in [(18, 10), (12, 6), (7, 3), (30, 14)] {
+            let scaling = (out_width, out_height) != (width, height);
+            for turns in 0..4u8 {
+                let image = convert(&planes, (out_width, out_height), turns);
+                for oy in 0..out_height {
+                    for ox in 0..out_width {
+                        let sx = ox * width / out_width;
+                        let sy = oy * height / out_height;
+                        let (right, below) = if scaling {
+                            ((sx + 1).min(width - 1), (sy + 1).min(height - 1))
+                        } else {
+                            (sx, sy)
+                        };
+                        let sum: u32 = [(sx, sy), (right, sy), (sx, below), (right, below)]
+                            .iter()
+                            .map(|&(x, y_at)| u32::from(y[y_at * strides.0 + x]))
+                            .sum();
+                        let chroma = sy / 2 * strides.1 + sx / 2;
+                        let expected = rgb(
+                            (sum as i32 + 2) / 4,
+                            i32::from(u[chroma]),
+                            i32::from(v[chroma]),
+                        );
+                        let (tx, ty) = match turns {
+                            1 => (out_height - 1 - oy, ox),
+                            2 => (out_width - 1 - ox, out_height - 1 - oy),
+                            3 => (oy, out_width - 1 - ox),
+                            _ => (ox, oy),
+                        };
+                        assert_eq!(
+                            image.pixels()[ty * image.width() + tx],
+                            expected,
+                            "({ox}, {oy}) at {out_width}x{out_height}, turns {turns}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

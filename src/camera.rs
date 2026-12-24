@@ -114,16 +114,20 @@ impl Source {
         let mut taken = None;
         let converted = self.camera.read(|pixel, data, width, height, stride| {
             taken = Some(std::time::Instant::now());
-            let picture = match pixel {
-                Pixel::I420 => planar_to_i420(data, width, height, stride),
-                Pixel::Nv12 => nv12_to_i420(data, width, height, stride),
-                _ => to_i420(pixel, data, width, height),
-            };
-            let Some(picture) = picture else {
-                return false;
-            };
-            picture.scale_into(size, out);
-            true
+            // YU12 and NV12 go straight from the camera's buffer into `out`,
+            // without a copy of the whole frame in between.
+            match pixel {
+                Pixel::I420 => {
+                    planar(data, width, height, stride).map(|frame| frame.scale_into(size, out))
+                }
+                Pixel::Nv12 => {
+                    nv12(data, width, height, stride).map(|frame| frame.scale_into(size, out))
+                }
+                _ => {
+                    to_i420(pixel, data, width, height).map(|picture| picture.scale_into(size, out))
+                }
+            }
+            .is_some()
         });
         match converted {
             Ok(true) => Read::Frame(taken.unwrap_or_else(std::time::Instant::now)),
@@ -232,14 +236,67 @@ pub struct I420 {
 impl I420 {
     /// Writes the picture at `size` into `out` (Y, U, V), nearest sample.
     pub fn scale_into(&self, size: (usize, usize), out: &mut [u8]) {
+        let plane = |data, stride| Plane {
+            data,
+            stride,
+            step: 1,
+            first: 0,
+        };
+        Frame {
+            size: (self.width, self.height),
+            y: plane(&self.y, self.width),
+            u: plane(&self.u, self.width / 2),
+            v: plane(&self.v, self.width / 2),
+        }
+        .scale_into(size, out);
+    }
+}
+
+/// One plane where it lies in a buffer: rows are `stride` bytes apart, and a
+/// row's samples are every `step`th byte from `first` (NV12 interleaves U and
+/// V, so each has a step of two).
+struct Plane<'a> {
+    data: &'a [u8],
+    stride: usize,
+    step: usize,
+    first: usize,
+}
+
+/// A YUV 4:2:0 frame with both sides even, borrowed from a camera's buffer.
+struct Frame<'a> {
+    size: (usize, usize),
+    y: Plane<'a>,
+    u: Plane<'a>,
+    v: Plane<'a>,
+}
+
+impl Frame<'_> {
+    /// Writes the frame at `size` into `out` (Y, U, V), nearest sample.
+    fn scale_into(&self, size: (usize, usize), out: &mut [u8]) {
         let (width, height) = size;
         let (chroma_w, chroma_h) = (width / 2, height / 2);
         let (y_out, rest) = out.split_at_mut(width * height);
         let (u_out, v_out) = rest.split_at_mut(chroma_w * chroma_h);
-        sample(&self.y, (self.width, self.height), y_out, (width, height));
-        let source_chroma = (self.width / 2, self.height / 2);
+        sample(&self.y, self.size, y_out, (width, height));
+        let source_chroma = (self.size.0 / 2, self.size.1 / 2);
         sample(&self.u, source_chroma, u_out, (chroma_w, chroma_h));
         sample(&self.v, source_chroma, v_out, (chroma_w, chroma_h));
+    }
+
+    /// The frame copied out, without the buffer's padding.
+    fn to_i420(&self) -> I420 {
+        let (width, height) = self.size;
+        let mut y = vec![0; width * height * 3 / 2];
+        self.scale_into(self.size, &mut y);
+        let v = y.split_off(width * height + width * height / 4);
+        let u = y.split_off(width * height);
+        I420 {
+            width,
+            height,
+            y,
+            u,
+            v,
+        }
     }
 }
 
@@ -248,21 +305,35 @@ impl I420 {
 /// The source column of every output column is worked out once per plane rather than once per
 /// pixel: a 1080p camera scaled for a call is a division per pixel otherwise, on the thread that
 /// has to keep up with the camera.
-fn sample(from: &[u8], from_size: (usize, usize), to: &mut [u8], to_size: (usize, usize)) {
-    if from_size == to_size {
-        let length = to.len().min(from.len());
-        to[..length].copy_from_slice(&from[..length]);
-        return;
-    }
+fn sample(from: &Plane<'_>, from_size: (usize, usize), to: &mut [u8], to_size: (usize, usize)) {
     if to_size.0 == 0 || to_size.1 == 0 {
         return;
     }
+    let rows = to.chunks_exact_mut(to_size.0).take(to_size.1);
+    // How much of a row the samples span.
+    let span = from_size.0 * from.step;
+    if from_size == to_size {
+        for (row, line) in rows.enumerate() {
+            let start = row * from.stride;
+            match from.data.get(start..start + span) {
+                Some(source) if from.step == 1 => line.copy_from_slice(source),
+                // Fixed pairs, which the compiler turns into vector code.
+                Some(source) => {
+                    for (out, pair) in line.iter_mut().zip(source.as_chunks::<2>().0) {
+                        *out = pair[from.first];
+                    }
+                }
+                None => line.fill(128),
+            }
+        }
+        return;
+    }
     let columns: Vec<usize> = (0..to_size.0)
-        .map(|column| column * from_size.0 / to_size.0)
+        .map(|column| column * from_size.0 / to_size.0 * from.step + from.first)
         .collect();
-    for (row, line) in to.chunks_exact_mut(to_size.0).take(to_size.1).enumerate() {
-        let start = row * from_size.1 / to_size.1 * from_size.0;
-        match from.get(start..start + from_size.0) {
+    for (row, line) in rows.enumerate() {
+        let start = row * from_size.1 / to_size.1 * from.stride;
+        match from.data.get(start..start + span) {
             Some(source) => {
                 for (out, &column) in line.iter_mut().zip(&columns) {
                     *out = source.get(column).copied().unwrap_or(128);
@@ -277,9 +348,9 @@ fn sample(from: &[u8], from_size: (usize, usize), to: &mut [u8], to_size: (usize
 /// column. YU12 requires even dimensions. `None` when the data does not hold a whole frame.
 pub fn to_i420(pixel: Pixel, data: &[u8], width: usize, height: usize) -> Option<I420> {
     match pixel {
-        Pixel::I420 => planar_to_i420(data, width, height, width),
+        Pixel::I420 => planar(data, width, height, width).map(|frame| frame.to_i420()),
         Pixel::Yuyv => yuyv_to_i420(data, width, height),
-        Pixel::Nv12 => nv12_to_i420(data, width, height, width),
+        Pixel::Nv12 => nv12(data, width, height, width).map(|frame| frame.to_i420()),
         Pixel::Mjpeg => {
             let picture =
                 image::load_from_memory_with_format(data, image::ImageFormat::Jpeg).ok()?;
@@ -311,7 +382,7 @@ pub fn to_i420(pixel: Pixel, data: &[u8], width: usize, height: usize) -> Option
 }
 
 /// V4L2 YU12 stores Y, U, V in one buffer; chroma rows have half the luma stride.
-fn planar_to_i420(data: &[u8], width: usize, height: usize, stride: usize) -> Option<I420> {
+fn planar(data: &[u8], width: usize, height: usize, stride: usize) -> Option<Frame<'_>> {
     if width < 2
         || height < 2
         || !width.is_multiple_of(2)
@@ -326,20 +397,17 @@ fn planar_to_i420(data: &[u8], width: usize, height: usize, stride: usize) -> Op
     let chroma_len = chroma_stride.checked_mul(height / 2)?;
     let total = y_len.checked_add(chroma_len.checked_mul(2)?)?;
     let data = data.get(..total)?;
-    let plane = |offset: usize, row_stride: usize, columns: usize, rows: usize| {
-        let mut out = Vec::with_capacity(columns * rows);
-        for row in 0..rows {
-            let start = offset + row * row_stride;
-            out.extend_from_slice(&data[start..start + columns]);
-        }
-        out
+    let plane = |offset: usize, stride: usize| Plane {
+        data: &data[offset..],
+        stride,
+        step: 1,
+        first: 0,
     };
-    Some(I420 {
-        width,
-        height,
-        y: plane(0, stride, width, height),
-        u: plane(y_len, chroma_stride, width / 2, height / 2),
-        v: plane(y_len + chroma_len, chroma_stride, width / 2, height / 2),
+    Some(Frame {
+        size: (width, height),
+        y: plane(0, stride),
+        u: plane(y_len, chroma_stride),
+        v: plane(y_len + chroma_len, chroma_stride),
     })
 }
 
@@ -375,7 +443,7 @@ fn yuyv_to_i420(data: &[u8], width: usize, height: usize) -> Option<I420> {
 /// V4L2 NV12 stores the Y plane and then interleaved UV rows in one buffer,
 /// both with the driver's row stride. Apple's ISP pads its portrait modes'
 /// rows (720 wide in 768 bytes), so reading rows `width` apart shears them.
-fn nv12_to_i420(data: &[u8], width: usize, height: usize, stride: usize) -> Option<I420> {
+fn nv12(data: &[u8], width: usize, height: usize, stride: usize) -> Option<Frame<'_>> {
     let (even_w, even_h) = (width & !1, height & !1);
     let chroma_rows = height.div_ceil(2);
     let chroma_stride = stride.max(width.div_ceil(2).checked_mul(2)?);
@@ -384,26 +452,22 @@ fn nv12_to_i420(data: &[u8], width: usize, height: usize, stride: usize) -> Opti
     if even_w == 0 || even_h == 0 || stride < width || data.len() < total {
         return None;
     }
-    let mut y = Vec::with_capacity(even_w * even_h);
-    for row in 0..even_h {
-        y.extend_from_slice(&data[row * stride..row * stride + even_w]);
-    }
-    let chroma = &data[y_len..];
-    let mut u = Vec::with_capacity(even_w * even_h / 4);
-    let mut v = Vec::with_capacity(even_w * even_h / 4);
-    for row in 0..even_h / 2 {
-        let line = &chroma[row * chroma_stride..row * chroma_stride + even_w];
-        for pair in line.as_chunks::<2>().0 {
-            u.push(pair[0]);
-            v.push(pair[1]);
-        }
-    }
-    Some(I420 {
-        width: even_w,
-        height: even_h,
-        y,
-        u,
-        v,
+    let chroma = |first| Plane {
+        data: &data[y_len..],
+        stride: chroma_stride,
+        step: 2,
+        first,
+    };
+    Some(Frame {
+        size: (even_w, even_h),
+        y: Plane {
+            data,
+            stride,
+            step: 1,
+            first: 0,
+        },
+        u: chroma(0),
+        v: chroma(1),
     })
 }
 
@@ -612,11 +676,16 @@ fn view(shared: &Shared, repaint: &egui::Context) {
     let (width, height) = size;
     let (luma, chroma) = (width * height, (width / 2) * (height / 2));
     let preview = fit_even(size, PREVIEW_BUDGET);
+    // The frame the newest one replaced, to read the next one into.
+    let mut spare = None;
     while !shared.stop.load(std::sync::atomic::Ordering::Relaxed) {
-        let mut planes = vec![0u8; luma + 2 * chroma];
+        let mut planes = spare.take().unwrap_or_else(|| vec![0u8; luma + 2 * chroma]);
         match source.read(&mut planes, size) {
             Read::Frame(_) => {}
-            Read::Idle => continue,
+            Read::Idle => {
+                spare = Some(planes);
+                continue;
+            }
             Read::Ended => {
                 shared.fail("the camera stopped delivering frames".to_owned(), repaint);
                 break;
@@ -631,13 +700,18 @@ fn view(shared: &Shared, repaint: &egui::Context) {
             preview,
             0,
         );
-        *locked(&shared.latest) = Some(Latest {
+        let previous = locked(&shared.latest).replace(Latest {
             preview: std::sync::Arc::new(image),
             full: Full::Yuv {
                 planes: std::sync::Arc::new(planes),
                 size,
             },
         });
+        // A photo being taken may still hold it; then the next frame gets its own.
+        spare = match previous.map(|old| old.full) {
+            Some(Full::Yuv { planes, .. }) => std::sync::Arc::into_inner(planes),
+            _ => None,
+        };
         repaint.request_repaint();
     }
     source.stop();
@@ -1111,7 +1185,7 @@ mod tests {
     #[test]
     fn yu12_skips_padding_in_each_plane() {
         let data = [1, 2, 99, 99, 3, 4, 99, 99, 50, 99, 200, 99];
-        let picture = planar_to_i420(&data, 2, 2, 4).unwrap();
+        let picture = planar(&data, 2, 2, 4).unwrap().to_i420();
         assert_eq!(picture.y, [1, 2, 3, 4]);
         assert_eq!(picture.u, [50]);
         assert_eq!(picture.v, [200]);
@@ -1128,7 +1202,7 @@ mod tests {
             data.extend(row);
             data.extend([99; 2]);
         }
-        let picture = planar_to_i420(&data, 4, 4, 8).unwrap();
+        let picture = planar(&data, 4, 4, 8).unwrap().to_i420();
         assert_eq!(picture.y, [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3]);
         assert_eq!(picture.u, [40, 41, 42, 43]);
         assert_eq!(picture.v, [180, 181, 182, 183]);
@@ -1137,7 +1211,7 @@ mod tests {
     #[test]
     fn yu12_refuses_short_frames_and_invalid_layouts() {
         for length in 0..12 {
-            assert!(planar_to_i420(&[0; 12][..length], 2, 2, 4).is_none());
+            assert!(planar(&[0; 12][..length], 2, 2, 4).is_none());
         }
         for (width, height, stride) in [
             (0, 2, 2),
@@ -1148,7 +1222,7 @@ mod tests {
             (2, 2, 3),
             (2, 2, usize::MAX - 1),
         ] {
-            assert!(planar_to_i420(&[0; 32], width, height, stride).is_none());
+            assert!(planar(&[0; 32], width, height, stride).is_none());
         }
     }
 
@@ -1226,7 +1300,7 @@ mod tests {
     fn nv12_skips_padding_in_luma_and_chroma_rows() {
         // A 2x2 picture in rows of 4 bytes, the last 2 of each padding.
         let data = [1, 2, 0, 0, 3, 4, 0, 0, 50, 60, 0, 0];
-        let picture = nv12_to_i420(&data, 2, 2, 4).unwrap();
+        let picture = nv12(&data, 2, 2, 4).unwrap().to_i420();
         assert_eq!(picture.y, [1, 2, 3, 4]);
         assert_eq!(picture.u, [50]);
         assert_eq!(picture.v, [60]);
@@ -1239,7 +1313,7 @@ mod tests {
             1, 2, 0, 0, 3, 4, 0, 0, 5, 6, 0, 0, 7, 8, 0, 0, // Y
             50, 60, 0, 0, 51, 61, 0, 0, // UV
         ];
-        let picture = nv12_to_i420(&data, 2, 4, 4).unwrap();
+        let picture = nv12(&data, 2, 4, 4).unwrap().to_i420();
         assert_eq!(picture.y, [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(picture.u, [50, 51]);
         assert_eq!(picture.v, [60, 61]);
@@ -1247,9 +1321,9 @@ mod tests {
 
     #[test]
     fn nv12_refuses_short_frames_and_strides_narrower_than_the_picture() {
-        assert!(nv12_to_i420(&[1, 2, 0, 0, 3, 4, 0, 0, 50, 60], 2, 2, 4).is_none());
-        assert!(nv12_to_i420(&[1, 2, 3, 4, 50, 60], 2, 2, 1).is_none());
-        assert!(nv12_to_i420(&[], usize::MAX, 2, usize::MAX).is_none());
+        assert!(nv12(&[1, 2, 0, 0, 3, 4, 0, 0, 50, 60], 2, 2, 4).is_none());
+        assert!(nv12(&[1, 2, 3, 4, 50, 60], 2, 2, 1).is_none());
+        assert!(nv12(&[], usize::MAX, 2, usize::MAX).is_none());
     }
 
     #[test]
@@ -1280,6 +1354,49 @@ mod tests {
         let picture = to_i420(Pixel::Gray, &[7; 15], 5, 3).unwrap();
         assert_eq!((picture.width, picture.height), (4, 2));
         assert!(to_i420(Pixel::Yuyv, &[0; 4], 2, 2).is_none());
+    }
+
+    /// Reading straight from the camera's buffer gives the bytes that copying
+    /// the planes out first and then sampling them gave.
+    #[test]
+    fn padded_frames_scale_to_the_same_bytes_as_their_packed_copy() {
+        let (width, height, stride) = (34, 18, 48);
+        let data: Vec<u8> = (0..stride * height * 3 / 2)
+            .map(|at| (at * 37 % 251) as u8)
+            .collect();
+        let pixel = |x: usize, y: usize| data[y * stride + x];
+        let chroma = stride * height;
+        // Every plane of each layout, read one sample at a time.
+        let nv12_u = |x: usize, y: usize| data[chroma + y * stride + 2 * x];
+        let nv12_v = |x: usize, y: usize| data[chroma + y * stride + 2 * x + 1];
+        let yu12_u = |x: usize, y: usize| data[chroma + y * stride / 2 + x];
+        let yu12_v =
+            |x: usize, y: usize| data[chroma + stride / 2 * height / 2 + y * stride / 2 + x];
+        type At<'a> = &'a dyn Fn(usize, usize) -> u8;
+        let expected = |u: At<'_>, v: At<'_>, to: (usize, usize)| {
+            let mut out = Vec::new();
+            for (plane, from, to) in [
+                (&pixel as At<'_>, (width, height), to),
+                (u, (width / 2, height / 2), (to.0 / 2, to.1 / 2)),
+                (v, (width / 2, height / 2), (to.0 / 2, to.1 / 2)),
+            ] {
+                for y in 0..to.1 {
+                    for x in 0..to.0 {
+                        out.push(plane(x * from.0 / to.0, y * from.1 / to.1));
+                    }
+                }
+            }
+            out
+        };
+        for to in [(34, 18), (22, 12), (16, 8), (2, 2), (40, 20)] {
+            let mut out = vec![0; to.0 * to.1 * 3 / 2];
+            let frame = nv12(&data, width, height, stride).unwrap();
+            frame.scale_into(to, &mut out);
+            assert_eq!(out, expected(&nv12_u, &nv12_v, to), "NV12 to {to:?}");
+            let frame = planar(&data, width, height, stride).unwrap();
+            frame.scale_into(to, &mut out);
+            assert_eq!(out, expected(&yu12_u, &yu12_v, to), "YU12 to {to:?}");
+        }
     }
 
     #[test]
