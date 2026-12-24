@@ -1,6 +1,6 @@
 //! Shared avatars, fields, menus, and badges.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use egui::{
     Align, Color32, CornerRadius, Layout, Rect, Sense, Stroke, Ui, UiBuilder, Vec2, pos2, vec2,
@@ -350,6 +350,37 @@ pub fn scaled_image(ui: &Ui, path: &Path, size: Vec2) -> egui::Image<'static> {
     let uri = crate::bounded_image::scaled_uri(path, size, ui.ctx().pixels_per_point());
     crate::image_cache::touch(ui.ctx(), &uri);
     egui::Image::new(uri)
+}
+
+/// Which of a chat's two pictures to draw at `size` points: the large one, or
+/// the small one while the large one is still being decoded. They are separate
+/// files, so without this the initials flash between the two.
+pub fn ready_picture(
+    ui: &Ui,
+    size: f32,
+    full: Option<PathBuf>,
+    small: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let (Some(large), Some(_)) = (&full, &small) else {
+        return full.or(small);
+    };
+    // Loading it here is what starts the decoding. A copy of another size
+    // already stands in for it in `paint_avatar`.
+    let size = Vec2::splat(size);
+    let pending =
+        matches!(
+            scaled_image(ui, large, size)
+                .fit_to_exact_size(size)
+                .load_for_size(ui.ctx(), size),
+            Ok(egui::load::TexturePoll::Pending { .. })
+        ) && crate::image_cache::resident_scaled(ui.ctx(), &crate::util::image_uri(large))
+            .is_none_or(|uri| {
+                !matches!(
+                    egui::Image::new(uri).load_for_size(ui.ctx(), size),
+                    Ok(egui::load::TexturePoll::Ready { .. })
+                )
+            });
+    if pending { small } else { full }
 }
 
 /// Round profile picture, or id-colored initials when no picture is available.
@@ -1994,6 +2025,56 @@ mod tests {
             .expect("an allocated texture")
             .resolution;
         assert_eq!(pixels, [64, 64], "decoded at the drawn size, rounded up");
+    }
+
+    /// The large picture replaces the small one without the initials showing
+    /// in between, as when a person's details first open.
+    #[test]
+    fn a_large_picture_replaces_the_small_one_without_initials() {
+        let folder = tempfile::tempdir().unwrap();
+        let file = |name: &str, side| {
+            let path = folder.path().join(name);
+            image::RgbImage::from_pixel(side, side, image::Rgb([90, 120, 200]))
+                .save(&path)
+                .unwrap();
+            path
+        };
+        let (small, full) = (file("ada.jpg", 96), file("ada-full.jpg", 640));
+        let ctx = egui::Context::default();
+        crate::bounded_image::install(&ctx);
+        let palette = Palette::dark();
+        let size = 160.0;
+        // Draws one frame: the file it drew, and whether initials showed.
+        let frame = |large: Option<&PathBuf>| {
+            let mut drawn = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::splat(size));
+                drawn = ready_picture(ui, size, large.cloned(), Some(small.clone()));
+                paint_avatar(ui, &palette, rect, "Ada", "ada@example", drawn.as_deref());
+            });
+            output.textures_delta.clear();
+            let initials = output
+                .shapes
+                .iter()
+                .any(|shape| matches!(shape.shape, egui::Shape::Text(_)));
+            (drawn, initials)
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let wait = || {
+            assert!(std::time::Instant::now() < deadline, "never loaded");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        };
+        while frame(None).1 {
+            wait();
+        }
+        loop {
+            let (drawn, initials) = frame(Some(&full));
+            assert!(!initials, "the initials flashed");
+            if drawn.as_ref() == Some(&full) {
+                break;
+            }
+            wait();
+        }
     }
 
     /// A menu open over a button, with a row for each of `labels` (one
