@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build or download ZapFat (Apple Silicon macOS) and install /Applications/ZapFast.app.
+# Build or download ZapFast (Apple Silicon macOS) and install /Applications/ZapFast.app.
 #
 # Usage:
 #   ./scripts/install-macos.sh                   # build from local checkout & install
@@ -10,13 +10,13 @@
 # Optional environment variables:
 #   CODESIGN_IDENTITY   Signing identity passed to packaging/macos/bundle.sh (keeps
 #                       macOS Keychain/Mic/Camera/Speech permissions stable across rebuilds).
-#   ZAPFAT_REPO         GitHub repo for --from-release (default: stefanpenner/zapfast).
+#   ZAPFAST_REPO         GitHub repo for --from-release (default: stefanpenner/zapfast).
 set -euo pipefail
 
 DEST="/Applications/ZapFast.app"
 FROM_RELEASE=0
 RELAUNCH=0
-REPO="${ZAPFAT_REPO:-stefanpenner/zapfast}"
+REPO="${ZAPFAST_REPO:-stefanpenner/zapfast}"
 
 usage() {
     cat <<'EOF'
@@ -62,11 +62,11 @@ if [ "$(uname -s)" != "Darwin" ]; then
     exit 1
 fi
 if [ "$(uname -m)" != "arm64" ]; then
-    echo "error: ZapFat targets Apple Silicon (arm64). For Intel Macs, see https://zapfast.rocks/download/" >&2
+    echo "error: ZapFast targets Apple Silicon (arm64). For Intel Macs, see https://zapfast.rocks/download/" >&2
     exit 1
 fi
 
-TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/zapfat-install.XXXXXX")"
+TMPDIR_WORK="$(mktemp -d "${TMPDIR:-/tmp}/zapfast-install.XXXXXX")"
 MOUNT_POINT=""
 cleanup() {
     if [ -n "$MOUNT_POINT" ]; then
@@ -167,7 +167,7 @@ else
     SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
     REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
     if [ ! -f "$REPO_ROOT/Cargo.toml" ]; then
-        echo "error: run this script from a ZapFat git checkout, or pass --from-release." >&2
+        echo "error: run this script from a ZapFast git checkout, or pass --from-release." >&2
         exit 1
     fi
 
@@ -177,7 +177,7 @@ else
     export SDKROOT="${SDKROOT:-$(xcrun --show-sdk-path)}"
 
     version="$(awk -F '"' '/^version = / { print $2; exit }' "$REPO_ROOT/Cargo.toml")"
-    echo "Building ZapFat $version (release, Apple Silicon)..."
+    echo "Building ZapFast $version (release, Apple Silicon)..."
     (cd "$REPO_ROOT" && cargo build --locked --release --target aarch64-apple-darwin)
 
     target_dir="$(cd "$REPO_ROOT" && cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"

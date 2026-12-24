@@ -1,4 +1,4 @@
-name: Release ZapFat (macOS Apple Silicon)
+name: Release ZapFast (macOS Apple Silicon)
 
 on:
   push:
@@ -71,7 +71,7 @@ jobs:
           else
             echo "signed=false" >> "$GITHUB_OUTPUT"
             if [ "${{ github.event_name }}" = "push" ] && [ "${ALLOW_UNSIGNED_RELEASE:-false}" != "true" ]; then
-              echo "::error::Apple Developer ID / notarization secrets are not configured. See docs/RELEASING-ZAPFAT.md (or set repository variable ALLOW_UNSIGNED_RELEASE=true to publish an ad-hoc build)."
+              echo "::error::Apple Developer ID / notarization secrets are not configured. See docs/RELEASING-FORK.md (or set repository variable ALLOW_UNSIGNED_RELEASE=true to publish an ad-hoc build)."
               exit 1
             fi
             if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.allow_unsigned }}" != "true" ]; then
@@ -87,7 +87,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: zapfat-release-macos-arm64
+          key: zapfast-release-macos-arm64
 
       - name: Build Apple Silicon binary
         run: cargo build --locked --release --target aarch64-apple-darwin
@@ -96,7 +96,7 @@ jobs:
         if: steps.meta.outputs.signed == 'true'
         run: |
           set -euo pipefail
-          KEYCHAIN_PATH="$RUNNER_TEMP/zapfat-signing.keychain-db"
+          KEYCHAIN_PATH="$RUNNER_TEMP/zapfast-signing.keychain-db"
           KEYCHAIN_PASSWORD="$(openssl rand -base64 32)"
           CERT_PATH="$RUNNER_TEMP/certificate.p12"
 
@@ -162,7 +162,7 @@ jobs:
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: zapfat-${{ steps.meta.outputs.tag }}-macos-arm64
+          name: zapfast-${{ steps.meta.outputs.tag }}-macos-arm64
           path: |
             dist/${{ steps.meta.outputs.dmg }}
             dist/checksums.txt
@@ -175,7 +175,7 @@ jobs:
           files: |
             dist/${{ steps.meta.outputs.dmg }}
             dist/checksums.txt
-          name: ZapFat ${{ steps.meta.outputs.tag }}
+          name: ZapFast ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           draft: ${{ contains(steps.meta.outputs.tag, '-') }}
           prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}

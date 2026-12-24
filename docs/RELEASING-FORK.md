@@ -1,6 +1,6 @@
-# Releasing ZapFat (macOS Apple Silicon)
+# Releasing this fork (macOS Apple Silicon)
 
-ZapFat publishes signed, notarized Apple Silicon (`.dmg`) releases on
+This fork publishes signed, notarized Apple Silicon (`.dmg`) releases on
 [`stefanpenner/zapfast`](https://github.com/stefanpenner/zapfast/releases) via
 [`.github/workflows/release.yml`](../.github/workflows/release.yml).
 
@@ -22,7 +22,7 @@ Add these six repository secrets in **Settings → Secrets and variables → Act
 | `APPLE_TEAM_ID` | 10-character Apple Developer Team ID |
 | `APPLE_APP_PASSWORD` | App-specific password generated at [appleid.apple.com](https://appleid.apple.com) for `notarytool` |
 
-> **Dry-run before adding secrets:** You can trigger **Actions → Release ZapFat (macOS Apple Silicon) → Run workflow** with `allow_unsigned: true` to verify the build and `.dmg` packaging as a workflow artifact without publishing a release.
+> **Dry-run before adding secrets:** You can trigger **Actions → Release ZapFast (macOS Apple Silicon) → Run workflow** with `allow_unsigned: true` to verify the build and `.dmg` packaging as a workflow artifact without publishing a release.
 
 ## Cutting a release
 

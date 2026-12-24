@@ -1,5 +1,5 @@
 #!/bin/bash
-# Verify the Apple Silicon app inside a signed, notarized ZapFat release DMG.
+# Verify the Apple Silicon app inside a signed, notarized ZapFast release DMG.
 set -euo pipefail
 
 dmg="$1"

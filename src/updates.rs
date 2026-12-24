@@ -11,7 +11,7 @@ pub use fastframe_update::{
 };
 use fastframe_update::{MacConfig, MacTarget, ReqwestTransport, UpdateConfig};
 
-/// ZapFat's releases on `stefanpenner/zapfast`, keeping ZapFast's drop-in
+/// This fork's releases on `stefanpenner/zapfast`, keeping ZapFast's drop-in
 /// macOS bundle identity (`ZapFast.app` / `me.paolino.fastsapp`) so existing
 /// ZapFast archives and Keychain entries carry over without re-linking.
 pub const CONFIG: UpdateConfig = UpdateConfig {

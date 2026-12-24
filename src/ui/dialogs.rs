@@ -1091,12 +1091,12 @@ fn about(app: &mut App, ui: &mut egui::Ui) {
         let (logo, _) = ui.allocate_exact_size(egui::Vec2::splat(44.0), egui::Sense::hover());
         theme::mark(ui, logo.center(), 44.0);
         ui.vertical(|ui| {
-            theme::text(ui, "ZapFat", theme::bold(17.0), palette.text);
+            theme::text(ui, "ZapFast", theme::bold(17.0), palette.text);
             let version_label = crate::i18n::gettext(app.locale, "Version {version}")
                 .replace("{version}", env!("CARGO_PKG_VERSION"));
             theme::text(
                 ui,
-                format!("{version_label} · Apple Silicon fork of ZapFast"),
+                format!("{version_label} · Apple Silicon fork"),
                 theme::regular(13.0),
                 palette.secondary,
             );
