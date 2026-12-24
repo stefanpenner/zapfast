@@ -3666,6 +3666,21 @@ impl App {
             .filter(|chat| !chat.locked || self.locked_folder_open())
     }
 
+    /// The chat the reader left last that can still be opened, from the
+    /// back and forward history.
+    pub fn previous_chat(&self) -> Option<ChatId> {
+        self.nav_history
+            .past_chats()
+            .find(|id| {
+                self.open_chat.as_ref() != Some(*id)
+                    && self.chat(id).is_some_and(|chat| {
+                        (!chat.locked || self.locked_folder_open())
+                            && !self.is_community_parent(chat)
+                    })
+            })
+            .cloned()
+    }
+
     /// The label with this id, when it still exists.
     pub fn label(&self, id: &str) -> Option<&Label> {
         self.labels.iter().find(|label| label.id == id)
@@ -16401,6 +16416,61 @@ mod tests {
         app.apply(Action::NavigateForward, &ctx);
         assert_eq!(app.page, Page::Settings);
         assert_eq!(app.open_chat.as_deref(), Some(chat));
+    }
+
+    #[test]
+    fn ctrl_tab_switches_between_the_two_most_recent_chats() {
+        let ctx = egui::Context::default();
+        let mut app = app();
+        app.link = LinkStatus::Connected;
+        let chats = [
+            "15550000001@s.whatsapp.net",
+            "15550000002@s.whatsapp.net",
+            "15550000003@s.whatsapp.net",
+        ];
+        for chat in chats {
+            app.chats.push(Chat::new(chat.into(), "Ada".into()));
+        }
+        app.apply_actions(&ctx);
+        let ctrl_tab = |app: &mut App| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::CTRL,
+                    }],
+                    ..Default::default()
+                },
+                |ui| crate::ui::keys::handle(app, ui.ctx()),
+            );
+            output.textures_delta.clear();
+            app.apply_actions(&ctx);
+        };
+
+        ctrl_tab(&mut app);
+        assert_eq!(app.open_chat, None, "nothing was opened yet");
+        for chat in chats {
+            app.actions.push(Action::OpenChat(chat.into()));
+            app.apply_actions(&ctx);
+        }
+        ctrl_tab(&mut app);
+        assert_eq!(app.open_chat.as_deref(), Some(chats[1]));
+        ctrl_tab(&mut app);
+        assert_eq!(app.open_chat.as_deref(), Some(chats[2]), "and back again");
+
+        // From no open chat it returns to the one just left.
+        app.apply(Action::CloseChat, &ctx);
+        app.apply_actions(&ctx);
+        ctrl_tab(&mut app);
+        assert_eq!(app.open_chat.as_deref(), Some(chats[2]));
+
+        // A chat locked since is passed over for the one before it.
+        app.chats[1].locked = true;
+        ctrl_tab(&mut app);
+        assert_eq!(app.open_chat.as_deref(), Some(chats[0]));
     }
 
     #[test]

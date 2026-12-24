@@ -440,6 +440,19 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
     {
         actions.push(Action::SendRecording);
     }
+    // Ctrl+Tab returns to the chat left last, so a second press goes back.
+    if app.dialog.is_none()
+        && !app.show_update
+        && app.picker.is_none()
+        && app.reaction_target.is_none()
+        && app.recording.is_none()
+        && !menu_open
+        && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Tab))
+        && let Some(chat) = app.previous_chat()
+    {
+        app.scroll_chat_into_view = Some(chat.clone());
+        actions.push(Action::OpenChat(chat));
+    }
     // Alt+Up/Down switches chats without leaving the composer, and so do
     // Ctrl+Shift+[ and Ctrl+Shift+], WhatsApp's own keys. With Shift held,
     // US-style layouts report the brackets as braces, so both spellings
@@ -1302,6 +1315,13 @@ const DELETE_FOR_EVERYONE_KEYS: &str = if cfg!(target_os = "macos") {
     "Shift+Delete"
 };
 
+/// Control on every platform: Command+Tab belongs to macOS.
+const RECENT_CHAT_KEYS: &str = if cfg!(target_os = "macos") {
+    "Control+Tab"
+} else {
+    "Ctrl+Tab"
+};
+
 /// Shortcuts shown in the help dialog.
 pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+K / Ctrl+Shift+F", "Search chats"),
@@ -1313,6 +1333,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+L", "Focus the message input"),
     (EMOJI_KEYS, "Emoji picker (in the message input)"),
     ("Alt+↑ / Alt+↓", "Previous / next chat"),
+    (RECENT_CHAT_KEYS, "Switch to recent chat"),
     ("Ctrl+Shift+[ / ]", "Previous / next chat, as in WhatsApp"),
     ("Ctrl+1..9", "Open a chat by its position in the chat list"),
     ("Ctrl+Shift+1", "Chats"),
@@ -1391,6 +1412,7 @@ pub fn does(locale: crate::i18n::Locale, what: &'static str) -> std::borrow::Cow
             gettext(locale, "Emoji picker (in the message input)")
         }
         "Previous / next chat" => gettext(locale, "Previous / next chat"),
+        "Switch to recent chat" => gettext(locale, "Switch to recent chat"),
         "Previous / next chat, as in WhatsApp" => {
             gettext(locale, "Previous / next chat, as in WhatsApp")
         }
