@@ -648,8 +648,10 @@ files of one kind sort by date. One whose send time is unknown keeps the name
 ZapFast stored it under. **Show in folder** opens the attachment's folder and
 selects the file when the file manager supports it.
 
-Large photos are scaled down in linear light, so fine details keep their
-brightness.
+Photos carrying an ICC colour profile (such as Display P3) or PNG `cICP` colour
+tags (including PQ and HLG HDR) are colour-managed and tone-mapped for SDR
+displays. Large photos are scaled down in linear light, so fine details keep
+their brightness.
 
 A motion photo has a play button in its corner. Click it to download the short
 clip to the local cache and play it over the photo, muted and in a loop; click

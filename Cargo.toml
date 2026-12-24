@@ -61,6 +61,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 # Draws the picture editor's marks with anti-aliasing. The lottie sticker
 # renderer already brings this version.
 tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+# ICC and CICP colour-profile transforms for wide-gamut and HDR photos.
+# Already included through `image`.
+moxcms = "0.8"
 # WhatsApp Web protocol: pairing, encryption, history sync, and media. Version
 # 0.7.0 on crates.io enables `simd`, which needs nightly Rust. This commit builds
 # on stable and includes snapshot recovery and no-progress conflict handling

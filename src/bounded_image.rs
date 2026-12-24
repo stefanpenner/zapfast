@@ -516,11 +516,11 @@ pub(crate) fn decode_photo(bytes: &[u8]) -> Result<image::DynamicImage, String> 
 }
 
 /// Decodes a still raster image, rejecting one that would allocate past the
-/// bound before reserving the buffer, applying EXIF orientation, and scaling
-/// down once in linear light when `cover` or `texture_side` is smaller than the
-/// picture. Mirrors [`crate::animation`]'s poster decode: bound the reader
-/// (which rejects an oversized header before pixels), then reserve the decoded
-/// size against the allowance.
+/// bound before reserving the buffer, applying EXIF orientation and ICC/CICP
+/// colour management, and scaling down once in linear light when `cover` or
+/// `texture_side` is smaller than the picture. Mirrors [`crate::animation`]'s
+/// poster decode: bound the reader (which rejects an oversized header before
+/// pixels), then reserve the decoded size against the allowance.
 fn decode_into(
     bytes: &[u8],
     bound: Bound,
@@ -528,7 +528,9 @@ fn decode_into(
     texture_side: u32,
     scratch: &mut Vec<u8>,
 ) -> Result<ColorImage, String> {
-    let (decoder, orientation) = open(bytes, bound)?;
+    let (mut decoder, orientation) = open(bytes, bound)?;
+    let icc = decoder.icc_profile().ok().flatten();
+    let cicp = crate::photo_color::extract_png_cicp(bytes);
     let (width, height) = decoder.dimensions();
     let channels = match decoder.color_type() {
         image::ColorType::L8 => Some(1),
@@ -551,6 +553,8 @@ fn decode_into(
             cover,
             texture_side,
             orientation,
+            icc.as_deref(),
+            cicp,
         ));
     }
 
@@ -561,12 +565,11 @@ fn decode_into(
         texture_side,
         orientation,
     );
-    // Only pictures of more than 8 bits a channel get here.
-    let decoded = crate::photo_color::process_srgb_bytes(
-        image.into_rgba8().as_raw(),
-        [width, height],
-        4,
+    let decoded = crate::photo_color::process_dynamic_image(
+        &image,
         [out_width, out_height],
+        icc.as_deref(),
+        cicp,
         egui::vec2(shown_width as f32, shown_height as f32),
     );
     Ok(orient_color_image(decoded, orientation))
@@ -672,9 +675,10 @@ fn fit(image: &ColorImage, side: u32) -> ColorImage {
     crate::photo_color::resize_color_image_linear(image, out_w, out_h)
 }
 
-/// Scales decoded 8-bit pixels down once in linear light to satisfy `cover`
-/// and `texture_side` (never up), and orients the result. The source size is
-/// the oriented picture's own.
+/// Color-manages decoded 8-bit pixels in their source ICC/CICP space, scales
+/// them down once in linear light to satisfy `cover` and `texture_side` (never
+/// up), and orients the result. The source size is the oriented picture's own.
+#[allow(clippy::too_many_arguments)]
 fn scaled(
     pixels: &[u8],
     dims: [u32; 2],
@@ -682,6 +686,8 @@ fn scaled(
     cover: Option<[u32; 2]>,
     texture_side: u32,
     orientation: image::metadata::Orientation,
+    icc: Option<&[u8]>,
+    cicp: Option<moxcms::CicpProfile>,
 ) -> ColorImage {
     let (shown_width, shown_height, out_width, out_height) =
         target_dimensions(dims, cover, texture_side, orientation);
@@ -690,6 +696,8 @@ fn scaled(
         dims,
         channels,
         [out_width, out_height],
+        icc,
+        cicp,
         egui::vec2(shown_width as f32, shown_height as f32),
     );
     orient_color_image(decoded, orientation)
@@ -1392,6 +1400,8 @@ mod tests {
             Some([1, 1]),
             LARGE,
             Orientation::NoTransforms,
+            None,
+            None,
         );
         assert_eq!(edge_image.resolution(), [1, 1]);
         assert_eq!(
@@ -1418,6 +1428,8 @@ mod tests {
             Some([1, 1]),
             LARGE,
             Orientation::NoTransforms,
+            None,
+            None,
         );
         assert_eq!(grey_image.resolution(), [1, 1]);
         let g = grey_image.pixels()[0].r();
@@ -1433,6 +1445,8 @@ mod tests {
             Some([50, 50]),
             LARGE,
             Orientation::Rotate90,
+            None,
+            None,
         );
         assert_eq!(turned.source_size(), egui::vec2(200.0, 400.0));
         assert_eq!(
@@ -1496,7 +1510,7 @@ mod tests {
     }
 
     #[test]
-    fn decode_bounded_downscales_in_linear_light() {
+    fn decode_bounded_applies_png_cicp_and_linear_downscale() {
         // 2x2 black/white checkerboard PNG scaled to 1x1 averages in linear light (~188).
         let mut checker = image::RgbImage::new(2, 2);
         for y in 0..2 {
@@ -1515,6 +1529,39 @@ mod tests {
         assert!(
             (186..=189).contains(&px.r()),
             "expected linear checkerboard average ~188, got {px:?}"
+        );
+
+        // PNG with BT.2020 PQ cICP chunk decodes through the HDR SDR tone-mapping path.
+        let mut pq_png = Vec::new();
+        image::RgbImage::from_pixel(2, 2, image::Rgb([148, 148, 148]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut pq_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mut chunk = Vec::with_capacity(16);
+        chunk.extend_from_slice(&4_u32.to_be_bytes());
+        chunk.extend_from_slice(b"cICP");
+        chunk.extend_from_slice(&[9, 16, 0, 1]);
+        let mut crc = u32::MAX;
+        for byte in &chunk[4..12] {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ ((crc & 1).wrapping_neg() & 0xedb8_8320);
+            }
+        }
+        chunk.extend_from_slice(&(!crc).to_be_bytes());
+        let mut tagged = Vec::with_capacity(pq_png.len() + chunk.len());
+        tagged.extend_from_slice(&pq_png[..33]);
+        tagged.extend_from_slice(&chunk);
+        tagged.extend_from_slice(&pq_png[33..]);
+
+        let decoded = decode_bounded(&tagged, PHOTO, None, LARGE).unwrap();
+        assert_eq!(decoded.resolution(), [2, 2]);
+        assert!(
+            decoded.pixels()[0].r() >= 200,
+            "PQ SDR white should tone-map bright, got {:?}",
+            decoded.pixels()[0]
         );
     }
 
