@@ -3909,6 +3909,18 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                 app.scroll_anchor = Some(target.clone());
                 app.jump_highlight = Some(crate::app::JumpHighlight::new(group.to_owned(), target));
             }
+            "return-spot" => {
+                // Reading in the middle of a long chat, then a jump to an
+                // older message, which leaves the way back.
+                history_date_sample(app);
+                app.at_bottom = false;
+                let conversation = app.conversations.entry(SAMPLES[0].id.into()).or_default();
+                conversation.on_screen = vec!["history-date-45".into()];
+                // The first action fixes the opening place in the history.
+                app.actions.push(crate::model::Action::DropReturnSpot);
+                app.actions
+                    .push(crate::model::Action::ScrollTo("history-date-8".into()));
+            }
             "unread-divider" => {
                 let id = SAMPLES[1].id.to_owned();
                 app.open_chat = Some(id.clone());
@@ -11619,6 +11631,7 @@ mod tests {
             "unread-divider",
             "quotes",
             "quote-jump",
+            "return-spot",
             "select",
             "delete-message",
             "delete-message-mine",

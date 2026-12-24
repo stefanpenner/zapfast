@@ -986,6 +986,11 @@ chat, `PgUp`/`PgDn` scroll by about a page, and `Home`/`End` (or `Ctrl+End`)
 jump to the top or the newest message when the input is empty. With text in
 the input, they move the text cursor as in any editor.
 
+After a click on a quoted reply, a pinned message, or a search result in the
+chat you are reading takes you elsewhere in it, press Escape to go back to where
+you were. A **Back** pill above the newest-message button does the same. It goes
+away once you scroll back there yourself.
+
 With a mouse that has them, the **Back** and **Forward** side buttons step
 through the places you have visited, as in a browser: between chats, and
 between the chat list, Settings, and the wallpaper picker. Forward repeats a

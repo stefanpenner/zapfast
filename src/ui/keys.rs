@@ -394,6 +394,13 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
             actions.push(Action::ComposeStatus);
         } else if app.page == Page::Updates && app.status_viewer.is_some() {
             actions.push(Action::CloseStatusViewer);
+        } else if app.return_spot().is_some()
+            && !search_focused
+            && app.search.is_empty()
+            && !app.chat_search_visible()
+        {
+            // Back to where the chat was read before a jump.
+            actions.push(Action::NavigateBack);
         } else if app.page == Page::Calls && super::narrow(ctx) && app.call_picked() {
             // A narrow window shows the picked call's chat over the history:
             // Escape goes back to it, as the chat's Back does.

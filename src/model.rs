@@ -4542,6 +4542,8 @@ pub enum Action {
     MessageMenuOpened,
     /// Scrolls the open chat to a message.
     ScrollTo(String),
+    /// Forgets the spot a jump left, once the reader is back there.
+    DropReturnSpot,
     /// Goes to a replied message from the keys: as `ScrollTo`, but the
     /// message list moves only once the message is loaded.
     GoToReplied(String),

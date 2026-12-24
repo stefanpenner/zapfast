@@ -17,7 +17,7 @@ use crate::model::{
     Gif, GifError, InfoPanel, InfoView, Label, Media, MediaState, Message, Page, PickerTab, Scroll,
     SidebarDisplayMode, StickerPack, StickerShelf, Toast, ToastKind,
 };
-use crate::nav::{History, Location};
+use crate::nav::{History, Location, ReturnTo};
 use crate::paths::AppDirs;
 use crate::settings::{AccountRoster, NotificationSound, Settings, ThemeChoice};
 use crate::single_instance::{ControlCommand, Guard};
@@ -307,6 +307,8 @@ pub struct Conversation {
     /// Only then is reaching its top their ask for older messages: the unread
     /// divider also leaves the view near the top of a short chat (#1375).
     pub(crate) reader_moved: bool,
+    /// The messages in view in the last pass, top first.
+    pub(crate) on_screen: Vec<String>,
 }
 
 /// A keyboard scroll the message list eases through, one instant step per
@@ -7869,7 +7871,40 @@ impl App {
         self.nav_history.visit(Location {
             page: self.page.clone(),
             chat: self.open_chat.clone(),
+            spot: None,
         });
+    }
+
+    /// Records where the open chat is being read before a jump to `target`,
+    /// unless the reader can already see it.
+    fn remember_spot(&mut self, target: &str) {
+        let Some(chat) = self.open_chat.as_deref() else {
+            return;
+        };
+        let Some(conversation) = self.conversations.get(chat) else {
+            return;
+        };
+        let on_screen = &conversation.on_screen;
+        // Walking through search results keeps where the search began.
+        if on_screen.iter().any(|id| id == target)
+            || (self.chat_search_visible() && self.nav_history.spot(chat).is_some())
+        {
+            return;
+        }
+        let spot = if self.at_bottom {
+            ReturnTo::Bottom
+        } else if let Some(middle) = on_screen.get(on_screen.len() / 2) {
+            ReturnTo::Message(middle.clone())
+        } else {
+            return;
+        };
+        self.nav_history.jumped(spot);
+    }
+
+    /// The spot Escape and the Back pill return to in the open chat, if a
+    /// jump left one.
+    pub(crate) fn return_spot(&self) -> Option<&ReturnTo> {
+        self.nav_history.spot(self.open_chat.as_deref()?)
     }
 
     /// Steps to the place visited before this one, as the mouse's back button
@@ -7918,6 +7953,18 @@ impl App {
         }
         if self.page != location.page {
             self.apply(Action::Open(location.page), ctx);
+        }
+        match location.spot {
+            Some(ReturnTo::Bottom) if self.open_chat == wanted => {
+                self.scroll_anchor = None;
+                self.pending_follow = None;
+                self.apply(Action::ScrollToBottom, ctx);
+            }
+            Some(ReturnTo::Message(id)) if self.open_chat == wanted => {
+                self.pending_follow = None;
+                self.scroll_to_message(id, true);
+            }
+            _ => {}
         }
         // A chat that is gone, or locked outside its folder, cannot be opened.
         // Keeping its place would make every back step land on it again and
@@ -9525,6 +9572,9 @@ impl App {
                 // follows to the message instead (`follow_message` below).
                 let from_list =
                     self.messages_focused && self.open_chat.as_deref() == Some(chat.as_str());
+                if self.open_chat.as_deref() == Some(chat.as_str()) {
+                    self.remember_spot(&message);
+                }
                 self.open_chat(chat.clone());
                 // A locked chat stays shut outside its folder, even for a
                 // notification clicked before the chat was locked.
@@ -11635,7 +11685,10 @@ impl App {
                     ctx.request_discard("keep the message field focused on a background click");
                 }
             }
+            Action::DropReturnSpot => self.nav_history.drop_spots(),
             Action::ScrollToBottom => {
+                // The reader chose the newest message over any earlier spot.
+                self.nav_history.drop_spots();
                 self.scroll_to_bottom = true;
                 // Ctrl+End and the return-to-bottom button are explicit: they
                 // must win over a message bubble's retained keyboard focus.
@@ -11752,6 +11805,7 @@ impl App {
                 }
             }
             Action::ScrollTo(id) => {
+                self.remember_spot(&id);
                 self.scroll_to_message(id, true);
             }
             Action::GoToReplied(id) => {
@@ -11765,6 +11819,7 @@ impl App {
                 // Not loaded yet: the list keeps its place, rather than fall
                 // back to the newest message, and moves once the replied
                 // message arrives.
+                self.remember_spot(&id);
                 let asked = self.scroll_to_message(id.clone(), loaded);
                 if !loaded {
                     self.pending_follow = Some(PendingFollow {
@@ -29721,6 +29776,74 @@ mod tests {
             })
             .collect();
         assert_eq!(queries, ["a"], "the waiting scan still runs");
+    }
+
+    #[test]
+    fn escape_returns_to_where_a_quote_jump_started() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let chat = "1@s.whatsapp.net";
+        app.chats.push(Chat::new(chat.into(), "Ada".into()));
+        app.conversations.insert(
+            chat.into(),
+            Conversation {
+                requested: true,
+                complete: true,
+                messages: ["old", "here"].map(|id| message(chat, id, 10)).into(),
+                ..Default::default()
+            },
+        );
+        app.apply(Action::OpenChat(chat.into()), &ctx);
+        app.record_location();
+        let view = |app: &mut App, at_bottom| {
+            app.conversations.get_mut(chat).unwrap().on_screen = vec!["here".into()];
+            app.at_bottom = at_bottom;
+            app.scroll_anchor = None;
+        };
+        let escape = |app: &mut App| {
+            let input = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let context = egui::Context::default();
+            context
+                .run_ui(input, |ui| crate::ui::keys::handle(app, ui.ctx()))
+                .textures_delta
+                .clear();
+            app.actions.pop()
+        };
+
+        view(&mut app, false);
+        app.apply(Action::ScrollTo("old".into()), &ctx);
+        assert_eq!(escape(&mut app), Some(Action::NavigateBack));
+        app.apply(Action::NavigateBack, &ctx);
+        assert_eq!(app.scroll_anchor.as_deref(), Some("here"));
+        assert_eq!(app.open_chat.as_deref(), Some(chat));
+        assert_eq!(escape(&mut app), Some(Action::CloseChat), "one way back");
+
+        // From the newest message, back is the bottom.
+        view(&mut app, true);
+        app.apply(Action::ScrollTo("old".into()), &ctx);
+        app.apply(Action::NavigateBack, &ctx);
+        assert!(app.scroll_to_bottom);
+        assert_eq!(app.return_spot(), None);
+
+        // A target already in view moves nothing, so there is nothing to undo.
+        view(&mut app, false);
+        app.apply(Action::ScrollTo("here".into()), &ctx);
+        assert_eq!(app.return_spot(), None);
+
+        // The newest-message button gives the spot up.
+        view(&mut app, false);
+        app.apply(Action::ScrollTo("old".into()), &ctx);
+        app.apply(Action::ScrollToBottom, &ctx);
+        assert_eq!(app.return_spot(), None);
     }
 
     #[test]

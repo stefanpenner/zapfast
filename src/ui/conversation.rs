@@ -18,6 +18,7 @@ use crate::model::{
     Action, Chat, ChatActivity, ChatId, Content, Delivery, Dialog, LinkPreview, Media, MediaState,
     Message, PickerTab, Scroll,
 };
+use crate::nav::ReturnTo;
 use crate::theme::{self, Icon, Palette};
 use crate::wallpaper;
 
@@ -3445,6 +3446,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                 .map(|message| (message.id.clone(), divider.count, divider.placed))
         });
     let mut divider_placed = false;
+    let spot = app.return_spot().cloned();
+    let mut on_screen = Vec::new();
     let selection: Option<Vec<String>> = app
         .selection
         .as_ref()
@@ -4487,6 +4490,11 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                         {
                             visible_day = Some((message.timestamp, day_separator_top));
                         }
+                        // In view when its middle is, not by a sliver.
+                        let middle = before + measured / 2.0;
+                        if viewport.top() < middle && middle < viewport.bottom() {
+                            on_screen.push(message.id.clone());
+                        }
                         if before + height <= viewport.top() {
                             grew_above += measured - height;
                         }
@@ -4742,6 +4750,12 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         }
     }
     conversation.rows = rows;
+    // A reader who scrolls back to the spot needs no way back to it.
+    let spot_in_view = match &spot {
+        Some(ReturnTo::Message(id)) => on_screen.contains(id),
+        _ => false,
+    };
+    conversation.on_screen = on_screen;
     // Keep the rows on screen where they were when rows above them changed
     // height, unless this frame scrolled on purpose (to the end, a jump, or
     // the divider) or sticks to the end, where egui keeps the offset anyway.
@@ -4825,6 +4839,9 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
     app.conversations
         .insert(chat.id.clone(), std::mem::take(&mut conversation));
     app.at_bottom = at_bottom;
+    if moved_now && spot.is_some() && (spot_in_view || at_bottom) {
+        actions.push(Action::DropReturnSpot);
+    }
     if app.scroll_to_bottom
         && (reader_scrolled || (keyboard_navigation.get() && !scroll_forced && !hold_bottom))
     {
@@ -4931,6 +4948,18 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
         // Scrolling up releases stick-to-bottom.
         app.scroll_to_bottom = false;
     }
+    // After a jump, the way back. From the newest message, the button below
+    // already is one.
+    if matches!(spot, Some(ReturnTo::Message(_))) && !spot_in_view {
+        let above = if at_bottom { 14.0 } else { 62.0 };
+        paint_back_pill(
+            ui,
+            &palette,
+            app.locale,
+            output.inner_rect.right_bottom() - vec2(14.0, above),
+            &mut app.actions,
+        );
+    }
     // Show a return-to-bottom button while reading older messages.
     if !at_bottom {
         let rect = output.inner_rect;
@@ -4974,6 +5003,53 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
                 false,
             );
         }
+    }
+}
+
+/// The pill that returns to where the chat was read before a jump, its
+/// bottom right corner at `corner`.
+fn paint_back_pill(
+    ui: &mut egui::Ui,
+    palette: &Palette,
+    locale: crate::i18n::Locale,
+    corner: egui::Pos2,
+    actions: &mut Vec<Action>,
+) {
+    let label = crate::i18n::gettext(locale, "Back");
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_string(), theme::semibold(12.5), palette.text);
+    let size = vec2(galley.size().x + 44.0, 30.0);
+    let rect = Rect::from_min_max(corner - size, corner);
+    let response = ui
+        .interact(rect, ui.scope_id().with("back-pill"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label.as_ref())
+    });
+    let radius = CornerRadius::same(15);
+    ui.painter().add(
+        egui::epaint::Shadow {
+            offset: [0, 3],
+            blur: 10,
+            spread: 0,
+            color: palette.lift_shadow(),
+        }
+        .as_shape(rect, radius),
+    );
+    let fill = if response.hovered() {
+        palette.surface_hover
+    } else {
+        palette.overlay
+    };
+    ui.painter().rect_filled(rect, radius, fill);
+    theme::reveal_focus(&response);
+    let icon = Rect::from_center_size(pos2(rect.left() + 19.0, rect.center().y), Vec2::splat(14.0));
+    theme::paint_icon(ui, Icon::ArrowLeft, icon, 14.0, palette.accent);
+    let at = pos2(icon.right() + 6.0, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(at, galley, palette.text);
+    if response.clicked() {
+        actions.push(Action::NavigateBack);
     }
 }
 
