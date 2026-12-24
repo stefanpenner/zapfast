@@ -1300,6 +1300,7 @@ fn decode(
             .flush_after_decode(openh264::decoder::Flush::NoFlush),
     )
     .map_err(|error| error.to_string())?;
+    let matrix = declared_matrix(&sps);
     let mut parameters = Vec::new();
     crate::animation::push_annex_b(&mut parameters, &sps);
     crate::animation::push_annex_b(&mut parameters, &pps);
@@ -1309,6 +1310,7 @@ fn decode(
         from,
         turns,
         side,
+        matrix,
         held: None,
         frames,
         waker,
@@ -1353,6 +1355,8 @@ struct Output<'a> {
     turns: u8,
     /// Longest side of the pictures sent.
     side: u32,
+    /// The colour matrix the file declares.
+    matrix: Option<Matrix>,
     /// The newest frame before `from`, which shows at `from` until the next
     /// frame is due.
     held: Option<ColorImage>,
@@ -1366,7 +1370,7 @@ impl Output<'_> {
     fn frame(&mut self, at: Duration, yuv: &openh264::decoder::DecodedYUV<'_>) -> bool {
         if at < self.from {
             if at + FRAME >= self.from {
-                self.held = picture(yuv, self.turns, self.side);
+                self.held = picture(yuv, self.turns, self.side, self.matrix);
             }
             return true;
         }
@@ -1376,7 +1380,7 @@ impl Output<'_> {
         {
             return false;
         }
-        let Some(image) = picture(yuv, self.turns, self.side) else {
+        let Some(image) = picture(yuv, self.turns, self.side, self.matrix) else {
             return true;
         };
         let sent = self.frames.send(Delivery::Frame(at, image)).is_ok();
@@ -1410,6 +1414,8 @@ pub(crate) fn rgb_image(
         },
         out,
         turns,
+        // Calls and the camera are BT.601 at any size.
+        Matrix::BT601,
     )
 }
 
@@ -1430,8 +1436,13 @@ pub(crate) fn orientation_turns(orientation: u8) -> u8 {
 }
 
 /// Turns one decoded frame into an upright picture no larger than `side`
-/// on its longest side.
-fn picture(yuv: &openh264::decoder::DecodedYUV<'_>, turns: u8, side: u32) -> Option<ColorImage> {
+/// on its longest side. Without a declared matrix, its size picks one.
+fn picture(
+    yuv: &openh264::decoder::DecodedYUV<'_>,
+    turns: u8,
+    side: u32,
+    matrix: Option<Matrix>,
+) -> Option<ColorImage> {
     use openh264::formats::YUVSource;
 
     let (width, height) = yuv.dimensions();
@@ -1450,6 +1461,7 @@ fn picture(yuv: &openh264::decoder::DecodedYUV<'_>, turns: u8, side: u32) -> Opt
         &planes,
         (out_width as usize, out_height as usize),
         turns,
+        matrix.unwrap_or_else(|| Matrix::for_size(width, height)),
     ))
 }
 
@@ -1462,12 +1474,12 @@ struct Planes<'a> {
     size: (usize, usize),
 }
 
-/// Converts limited-range BT.601 YUV to RGB at `out` size, turned clockwise
+/// Converts limited-range YUV to RGB at `out` size, turned clockwise
 /// by `turns` quarter turns. Scaling happens during the conversion, one
 /// sample per output pixel, so a large video costs about as much as a small
 /// one; when scaling, luma is averaged over the first two by two source
 /// pixels each output pixel covers, which keeps downscaled edges smooth.
-fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> ColorImage {
+fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8, matrix: Matrix) -> ColorImage {
     let (width, height) = planes.size;
     let (out_width, out_height) = out;
     let turned = if turns % 2 == 1 {
@@ -1503,21 +1515,193 @@ fn convert(planes: &Planes<'_>, out: (usize, usize), turns: u8) -> ColorImage {
                 3 => (oy, out_width - 1 - ox),
                 _ => (ox, oy),
             };
-            pixels[ty * turned[0] + tx] = rgb(y as i32, i32::from(u[sx / 2]), i32::from(v[sx / 2]));
+            pixels[ty * turned[0] + tx] =
+                matrix.rgb(y as i32, i32::from(u[sx / 2]), i32::from(v[sx / 2]));
         }
     }
     ColorImage::new(turned, pixels)
 }
 
-/// One limited-range BT.601 pixel in RGB.
-fn rgb(y: i32, u: i32, v: i32) -> egui::Color32 {
-    let (c, d, e) = (298 * (y - 16), u - 128, v - 128);
-    let channel = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
-    egui::Color32::from_rgb(
-        channel(c + 409 * e),
-        channel(c - 100 * d - 208 * e),
-        channel(c + 516 * d),
-    )
+/// A limited-range YUV to RGB matrix, in 1/256ths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Matrix {
+    rv: i32,
+    gu: i32,
+    gv: i32,
+    bu: i32,
+}
+
+impl Matrix {
+    const BT601: Self = Self {
+        rv: 409,
+        gu: -100,
+        gv: -208,
+        bu: 516,
+    };
+    const BT709: Self = Self {
+        rv: 459,
+        gu: -55,
+        gv: -136,
+        bu: 541,
+    };
+
+    /// What players assume of a video that declares nothing: BT.709 from 720p up.
+    fn for_size(width: usize, height: usize) -> Self {
+        if width.max(height) >= 1280 || width.min(height) >= 720 {
+            Self::BT709
+        } else {
+            Self::BT601
+        }
+    }
+
+    fn rgb(self, y: i32, u: i32, v: i32) -> egui::Color32 {
+        let (c, d, e) = (298 * (y - 16), u - 128, v - 128);
+        let channel = |value: i32| ((value + 128) >> 8).clamp(0, 255) as u8;
+        egui::Color32::from_rgb(
+            channel(c + self.rv * e),
+            channel(c + self.gu * d + self.gv * e),
+            channel(c + self.bu * d),
+        )
+    }
+}
+
+/// The matrix an H.264 sequence parameter set declares in its VUI (ITU-T
+/// H.264 7.3.2.1.1 and E.1.1). Neither openh264 nor the MP4 reader tells.
+fn declared_matrix(sps: &[u8]) -> Option<Matrix> {
+    // Past the NAL header, without the emulation prevention bytes (00 00 03).
+    let mut bytes = Vec::with_capacity(sps.len());
+    let mut zeros = 0;
+    for &byte in sps.get(1..)? {
+        if zeros >= 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        bytes.push(byte);
+    }
+    let mut bits = Bits {
+        bytes: &bytes,
+        at: 0,
+    };
+    let profile = bits.take(8)?;
+    bits.take(16)?; // constraints and level
+    bits.golomb()?; // id
+    if matches!(
+        profile,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma = bits.golomb()?;
+        if chroma == 3 {
+            bits.take(1)?;
+        }
+        bits.golomb()?; // luma depth
+        bits.golomb()?; // chroma depth
+        bits.take(1)?;
+        if bits.take(1)? == 1 {
+            for list in 0..if chroma == 3 { 12 } else { 8 } {
+                if bits.take(1)? == 1 {
+                    let (mut last, mut next) = (8, 8);
+                    for _ in 0..if list < 6 { 16 } else { 64 } {
+                        if next != 0 {
+                            // A signed code: 1, -1, 2, -2 as 1, 2, 3, 4.
+                            let code = i64::from(bits.golomb()?);
+                            let delta = if code % 2 == 1 {
+                                (code + 1) / 2
+                            } else {
+                                -code / 2
+                            };
+                            next = (last + delta).rem_euclid(256);
+                        }
+                        if next != 0 {
+                            last = next;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    bits.golomb()?; // frame number bits
+    match bits.golomb()? {
+        0 => {
+            bits.golomb()?;
+        }
+        1 => {
+            bits.take(1)?;
+            bits.golomb()?;
+            bits.golomb()?;
+            for _ in 0..bits.golomb()? {
+                bits.golomb()?;
+            }
+        }
+        _ => {}
+    }
+    bits.golomb()?; // reference frames
+    bits.take(1)?;
+    bits.golomb()?; // width
+    bits.golomb()?; // height
+    if bits.take(1)? == 0 {
+        bits.take(1)?; // interlacing
+    }
+    bits.take(1)?;
+    if bits.take(1)? == 1 {
+        for _ in 0..4 {
+            bits.golomb()?; // cropping
+        }
+    }
+    if bits.take(1)? == 0 {
+        return None; // no VUI
+    }
+    // Aspect ratio, with its own width and height for code 255.
+    if bits.take(1)? == 1 && bits.take(8)? == 255 {
+        bits.take(32)?;
+    }
+    if bits.take(1)? == 1 {
+        bits.take(1)?; // overscan
+    }
+    if bits.take(1)? == 0 {
+        return None; // no video signal type
+    }
+    bits.take(4)?; // format and range
+    if bits.take(1)? == 0 {
+        return None; // no colour description
+    }
+    bits.take(16)?; // primaries and transfer
+    match bits.take(8)? {
+        1 => Some(Matrix::BT709),
+        5 | 6 => Some(Matrix::BT601),
+        _ => None,
+    }
+}
+
+/// Reads bits, most significant first.
+struct Bits<'a> {
+    bytes: &'a [u8],
+    at: usize,
+}
+
+impl Bits<'_> {
+    /// The next `count` bits, at most 32.
+    fn take(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0;
+        for _ in 0..count {
+            let byte = self.bytes.get(self.at / 8)?;
+            value = value << 1 | u32::from(byte >> (7 - self.at % 8) & 1);
+            self.at += 1;
+        }
+        Some(value)
+    }
+
+    /// One Exp-Golomb code.
+    fn golomb(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.take(1)? == 0 {
+            zeros += 1;
+            if zeros == 32 {
+                return None;
+            }
+        }
+        Some((1 << zeros) - 1 + self.take(zeros)?)
+    }
 }
 
 #[cfg(test)]
@@ -2049,18 +2233,18 @@ mod tests {
         };
         let black = egui::Color32::from_rgb(0, 0, 0);
         let white = egui::Color32::from_rgb(255, 255, 255);
-        let full = convert(&planes, (4, 2), 0);
+        let full = convert(&planes, (4, 2), 0, Matrix::BT601);
         assert_eq!(full.resolution(), [4, 2]);
         assert_eq!(full.pixels()[..4], [black, black, white, white]);
-        let half = convert(&planes, (2, 1), 0);
+        let half = convert(&planes, (2, 1), 0, Matrix::BT601);
         assert_eq!(half.pixels(), [black, white]);
         // A quarter turn clockwise puts the left half on top.
-        let turned = convert(&planes, (2, 1), 1);
+        let turned = convert(&planes, (2, 1), 1, Matrix::BT601);
         assert_eq!(turned.resolution(), [1, 2]);
         assert_eq!(turned.pixels(), [black, white]);
-        let upside_down = convert(&planes, (2, 1), 2);
+        let upside_down = convert(&planes, (2, 1), 2, Matrix::BT601);
         assert_eq!(upside_down.pixels(), [white, black]);
-        let back = convert(&planes, (2, 1), 3);
+        let back = convert(&planes, (2, 1), 3, Matrix::BT601);
         assert_eq!(back.pixels(), [white, black]);
     }
 
@@ -2088,7 +2272,7 @@ mod tests {
         };
         let black = egui::Color32::from_rgb(0, 0, 0);
         let white = egui::Color32::from_rgb(255, 255, 255);
-        let upright = convert(&planes, (4, 2), orientation_turns(1));
+        let upright = convert(&planes, (4, 2), orientation_turns(1), Matrix::BT601);
         assert_eq!(
             upright.resolution(),
             [2, 4],
@@ -2099,10 +2283,10 @@ mod tests {
             [white, white, white, white, black, black, black, black]
         );
         // An upright frame is left alone, and a half turn swaps the halves without reshaping.
-        let alone = convert(&planes, (4, 2), orientation_turns(0));
+        let alone = convert(&planes, (4, 2), orientation_turns(0), Matrix::BT601);
         assert_eq!(alone.resolution(), [4, 2]);
         assert_eq!(alone.pixels()[..4], [black, black, white, white]);
-        let halves = convert(&planes, (4, 2), orientation_turns(2));
+        let halves = convert(&planes, (4, 2), orientation_turns(2), Matrix::BT601);
         assert_eq!(halves.resolution(), [4, 2]);
         assert_eq!(halves.pixels()[..4], [white, white, black, black]);
     }
@@ -2113,9 +2297,9 @@ mod tests {
             a.r().abs_diff(b[0]) <= 2 && a.g().abs_diff(b[1]) <= 2 && a.b().abs_diff(b[2]) <= 2
         };
         // Limited-range BT.601 red, green, and blue.
-        assert!(near(rgb(81, 90, 240), [255, 0, 0]));
-        assert!(near(rgb(145, 54, 34), [0, 255, 0]));
-        assert!(near(rgb(41, 240, 110), [0, 0, 255]));
+        assert!(near(Matrix::BT601.rgb(81, 90, 240), [255, 0, 0]));
+        assert!(near(Matrix::BT601.rgb(145, 54, 34), [0, 255, 0]));
+        assert!(near(Matrix::BT601.rgb(41, 240, 110), [0, 0, 255]));
     }
 
     #[test]
@@ -2208,5 +2392,131 @@ mod tests {
             (missing - 1.0).abs() < 0.05,
             "a second in left {missing} s less"
         );
+    }
+
+    /// One 1280x720 frame of solid BT.601 red, encoded with the given VUI, if any:
+    /// its parameter sets, its slices in AVCC and the whole in Annex B.
+    fn hd_red(vui: Option<openh264::encoder::VuiConfig>) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        use openh264::encoder::{Encoder, EncoderConfig};
+        use openh264::formats::YUVSlices;
+
+        let (width, height) = (1280, 720);
+        let y = vec![81; width * height];
+        let (u, v) = (vec![90; width * height / 4], vec![240; width * height / 4]);
+        let source = YUVSlices::new((&y, &u, &v), (width, height), (width, width / 2, width / 2));
+        let config = vui.map_or_else(EncoderConfig::new, |vui| EncoderConfig::new().vui(vui));
+        let mut encoder =
+            Encoder::with_api_config(openh264::OpenH264API::from_source(), config).unwrap();
+        let stream = encoder.encode(&source).unwrap();
+        let (mut sps, mut pps, mut sample) = (Vec::new(), Vec::new(), Vec::new());
+        for layer in (0..stream.num_layers()).filter_map(|layer| stream.layer(layer)) {
+            for unit in (0..layer.nal_count()).filter_map(|unit| layer.nal_unit(unit)) {
+                let start = unit.iter().position(|&byte| byte == 1).unwrap() + 1;
+                let unit = &unit[start..];
+                match unit[0] & 0x1f {
+                    7 => sps = unit.to_vec(),
+                    8 => pps = unit.to_vec(),
+                    _ => {
+                        sample.extend_from_slice(&(unit.len() as u32).to_be_bytes());
+                        sample.extend_from_slice(unit);
+                    }
+                }
+            }
+        }
+        (sps, pps, sample, stream.to_vec())
+    }
+
+    fn centre(image: &ColorImage) -> egui::Color32 {
+        image.pixels()[image.pixels().len() / 2 + image.width() / 2]
+    }
+
+    fn red(colour: egui::Color32) -> bool {
+        colour.r() >= 250 && colour.g() <= 5 && colour.b() <= 5
+    }
+
+    #[test]
+    fn a_declared_matrix_is_read_from_the_parameter_set() {
+        use openh264::encoder::VuiConfig;
+
+        for (vui, expected) in [
+            (Some(VuiConfig::bt601()), Some(Matrix::BT601)),
+            (Some(VuiConfig::bt709()), Some(Matrix::BT709)),
+            (None, None),
+        ] {
+            assert_eq!(declared_matrix(&hd_red(vui).0), expected);
+        }
+        let sps = hd_red(Some(VuiConfig::bt709())).0;
+        for length in 0..sps.len() {
+            declared_matrix(&sps[..length]);
+        }
+    }
+
+    #[test]
+    fn a_silent_video_takes_its_matrix_from_its_size() {
+        for (width, height) in [(1280, 720), (720, 1280), (1920, 1080), (1280, 534)] {
+            assert_eq!(Matrix::for_size(width, height), Matrix::BT709);
+        }
+        for (width, height) in [(640, 480), (480, 848), (1024, 576)] {
+            assert_eq!(Matrix::for_size(width, height), Matrix::BT601);
+        }
+        // BT.709 limited-range red, green and blue.
+        let near = |a: egui::Color32, b: [u8; 3]| {
+            a.r().abs_diff(b[0]) <= 2 && a.g().abs_diff(b[1]) <= 2 && a.b().abs_diff(b[2]) <= 2
+        };
+        assert!(near(Matrix::BT709.rgb(63, 102, 240), [255, 0, 0]));
+        assert!(near(Matrix::BT709.rgb(173, 42, 26), [0, 255, 0]));
+        assert!(near(Matrix::BT709.rgb(32, 240, 118), [0, 0, 255]));
+    }
+
+    #[test]
+    fn an_hd_video_that_declares_bt601_keeps_its_colours() {
+        use openh264::encoder::VuiConfig;
+
+        let (sps, pps, sample, _) = hd_red(Some(VuiConfig::bt601()));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("hd.mp4");
+        let file = std::fs::File::create(&path).unwrap();
+        let brand = |name: &str| name.parse().unwrap();
+        let config = mp4::Mp4Config {
+            major_brand: brand("isom"),
+            minor_version: 512,
+            compatible_brands: vec![brand("isom"), brand("avc1")],
+            timescale: 1000,
+        };
+        let mut writer = mp4::Mp4Writer::write_start(file, &config).unwrap();
+        let track = mp4::AvcConfig {
+            width: 1280,
+            height: 720,
+            seq_param_set: sps,
+            pic_param_set: pps,
+        };
+        writer.add_track(&mp4::TrackConfig::from(track)).unwrap();
+        let sample = mp4::Mp4Sample {
+            start_time: 0,
+            duration: 40,
+            rendering_offset: 0,
+            is_sync: true,
+            bytes: sample.into(),
+        };
+        writer.write_sample(1, &sample).unwrap();
+        writer.write_end().unwrap();
+
+        let deliveries = collect(&path, Duration::ZERO);
+        let frame = deliveries.iter().find_map(|delivery| match delivery {
+            Delivery::Frame(_, image) => Some(image),
+            _ => None,
+        });
+        let colour = centre(frame.expect("a frame"));
+        assert!(red(colour), "{colour:?}");
+    }
+
+    #[test]
+    fn calls_and_the_camera_stay_bt601_at_hd() {
+        let (width, height) = (1280, 720);
+        let y = vec![81; width * height];
+        let (u, v) = (vec![90; width * height / 4], vec![240; width * height / 4]);
+        let strides = (width, width / 2, width / 2);
+        let image = rgb_image(&y, &u, &v, strides, (width, height), (width, height), 0);
+        assert!(red(centre(&image)));
     }
 }
