@@ -5018,7 +5018,7 @@ fn paint_back_pill(
     let label = crate::i18n::gettext(locale, "Back");
     let galley =
         ui.painter()
-            .layout_no_wrap(label.to_string(), theme::semibold(12.5), palette.text);
+            .bidi_layout_no_wrap(label.to_string(), theme::semibold(12.5), palette.text);
     let size = vec2(galley.size().x + 44.0, 30.0);
     let rect = Rect::from_min_max(corner - size, corner);
     let response = ui
